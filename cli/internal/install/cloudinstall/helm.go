@@ -47,7 +47,8 @@ const (
 	TraefikNamespace              = "traefik"
 	TraefikPrivateLinkServiceName = "traefik"
 
-	AzureLinuxImage = "mcr.microsoft.com/azurelinux/base/core:3.0"
+	// Use a dated tag: nodes that already cached a floating tag such as 3.0 keep running the old image.
+	AzureLinuxImage = "mcr.microsoft.com/azurelinux/base/core:3.0.20261207"
 )
 
 type MirrorableRegistry string
