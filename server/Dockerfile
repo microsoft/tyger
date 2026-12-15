@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.203-azurelinux3.0 AS build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0.404-azurelinux3.0 AS build
 ARG TARGETARCH
 
 WORKDIR /cp
@@ -43,9 +43,9 @@ RUN dotnet publish --no-restore --arch ${TARGETARCH} -c release -o /control-plan
 WORKDIR /src/server/DataPlane
 RUN dotnet publish --no-restore --arch ${TARGETARCH} -c release -o /data-plane
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.7-azurelinux3.0 AS runtime-prep
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-azurelinux3.0 AS runtime-prep
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.7-azurelinux3.0-distroless AS tyger-server
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-azurelinux3.0-distroless AS tyger-server
 COPY --from=build /cp /app
 WORKDIR /app/bin
 COPY --from=runtime-prep /usr/bin/sleep .
@@ -54,7 +54,7 @@ COPY --from=build /control-plane .
 USER app:app
 ENTRYPOINT ["/app/bin/tyger-server"]
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.7-azurelinux3.0-distroless AS tyger-data-plane-server
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.15-azurelinux3.0-distroless AS tyger-data-plane-server
 COPY --from=build /dp /app
 WORKDIR /app/bin
 COPY --from=build /static/curl .

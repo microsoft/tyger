@@ -47,20 +47,11 @@ func (inst *Installer) CreateStorageAccount(ctx context.Context,
 	}
 
 	parameters := armstorage.AccountCreateParameters{
-		Tags:     tags,
-		Location: &storageAccountConfig.Location,
-		Kind:     Ptr(armstorage.KindStorageV2),
-		SKU:      &armstorage.SKU{Name: (*armstorage.SKUName)(&storageAccountConfig.Sku)},
-		Properties: &armstorage.AccountPropertiesCreateParameters{
-			AllowSharedKeyAccess:   Ptr(false),
-			EnableHTTPSTrafficOnly: Ptr(true),
-			MinimumTLSVersion:      Ptr(armstorage.MinimumTLSVersionTLS12),
-			DNSEndpointType:        Ptr(armstorage.DNSEndpointType(storageAccountConfig.DnsEndpointType)),
-		},
-	}
-
-	if inst.Config.Cloud.PrivateNetworking {
-		parameters.Properties.PublicNetworkAccess = Ptr(armstorage.PublicNetworkAccessDisabled)
+		Tags:       tags,
+		Location:   &storageAccountConfig.Location,
+		Kind:       Ptr(armstorage.KindStorageV2),
+		SKU:        &armstorage.SKU{Name: (*armstorage.SKUName)(&storageAccountConfig.Sku)},
+		Properties: storageAccountProperties(storageAccountConfig, inst.Config.Cloud.PrivateNetworking),
 	}
 
 	log.Ctx(ctx).Info().Msgf("Creating or updating storage account '%s'", storageAccountConfig.Name)
@@ -106,6 +97,20 @@ func (inst *Installer) CreateStorageAccount(ctx context.Context,
 	}
 
 	return nil, nil
+}
+
+func storageAccountProperties(config *StorageAccountConfig, privateNetworking bool) *armstorage.AccountPropertiesCreateParameters {
+	properties := &armstorage.AccountPropertiesCreateParameters{
+		AllowBlobPublicAccess:  Ptr(false),
+		AllowSharedKeyAccess:   Ptr(false),
+		EnableHTTPSTrafficOnly: Ptr(true),
+		MinimumTLSVersion:      Ptr(armstorage.MinimumTLSVersionTLS12),
+		DNSEndpointType:        Ptr(armstorage.DNSEndpointType(config.DnsEndpointType)),
+	}
+	if privateNetworking {
+		properties.PublicNetworkAccess = Ptr(armstorage.PublicNetworkAccessDisabled)
+	}
+	return properties
 }
 
 func configureNetworkSecurityPerimeterForStorageAccount(ctx context.Context, inst *Installer, storageAccount armstorage.Account) error {

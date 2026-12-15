@@ -47,7 +47,8 @@ const (
 	TraefikNamespace              = "traefik"
 	TraefikPrivateLinkServiceName = "traefik"
 
-	AzureLinuxImage = "mcr.microsoft.com/azurelinux/base/core:3.0"
+	// Use a dated tag: nodes that already cached a floating tag such as 3.0 keep running the old image.
+	AzureLinuxImage = "mcr.microsoft.com/azurelinux/base/core:3.0.20261207"
 )
 
 type MirrorableRegistry string
@@ -285,7 +286,7 @@ func (inst *Installer) installCertManager(ctx context.Context, restConfigPromise
 
 	log.Ctx(ctx).Info().Msg("Installing cert-manager")
 
-	imageTag := MirrorableTag("1.12.15-6.3.0.20260401")
+	imageTag := MirrorableTag("1.12.15-15.3.0.20261128")
 	certManagerConfig := HelmChartConfig{
 		Namespace:   "cert-manager",
 		ReleaseName: "cert-manager",
@@ -356,7 +357,7 @@ func (inst *Installer) installNvidiaDevicePlugin(ctx context.Context, restConfig
 		Values: map[string]any{
 			"image": map[string]any{
 				"repository": MirrorableQualifiedRepository("mcr.microsoft.com/oss/v2/nvidia/k8s-device-plugin"),
-				"tag":        MirrorableTag("v0.19.1-1"),
+				"tag":        MirrorableTag("v0.19.1-29"),
 			},
 			"nodeSelector": map[string]any{
 				"kubernetes.azure.com/accelerator": "nvidia",

@@ -45,7 +45,8 @@ az-login-from-host:
 	scripts/az-login-from-host.sh
 
 build-csharp:
-	dotnet build server/tyger.sln
+	cd server
+	dotnet build tyger.sln
 
 build-go:
 	cd cli
@@ -58,9 +59,10 @@ run: set-localsettings
 	dotnet run -v m --no-restore
 
 unit-test:
+	cd server
 	find . -name *csproj | xargs -L 1 dotnet test --no-restore -v q
 	
-	cd cli
+	cd ../cli
 	go test ./... | { grep -v "\\[[no test files\\]" || true; }
 
 _docker-build:

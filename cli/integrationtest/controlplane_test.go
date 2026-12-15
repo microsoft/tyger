@@ -42,7 +42,7 @@ import (
 const (
 	BasicImage = "mcr.microsoft.com/azurelinux/base/core:3.0"
 	GpuImage   = "nvidia/cuda:11.0.3-base-ubuntu20.04"
-	AzCliImage = "mcr.microsoft.com/azure-cli:2.64.0"
+	AzCliImage = "mcr.microsoft.com/azure-cli:2.94.0"
 )
 
 func init() {
