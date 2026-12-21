@@ -42,6 +42,8 @@
 # does not isolate a Tyger role. Do not authorize PR runs with main access.
 #
 # Other setup:
+# - Agents: Do not attach a Tyger identity to an agent. Verify platform
+#   identity permissions in the pool configuration.
 # - Environments: one per slot (TODO-tyger-pr-slot-38 to -52), each with an
 #   Exclusive lock check, used by this pipeline and by
 #   azure-pipelines-pr-cleanup.yml. The lock coordinates the stages that use
@@ -53,6 +55,13 @@
 #   azure-pipelines-pr-cleanup.yml.
 # - Make this pipeline's result a required status check on main in GitHub,
 #   once it is reliable.
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
 # -----------------------------------------------------------------------------
 
 name: pr-$(Date:yyyyMMdd)$(Rev:.r)
@@ -87,11 +96,14 @@ parameters:
     default: [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
 
 variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
   # Windows pool for the 1ES templates' injected source analysis.
   - name: analysisPool
     value: "TODO-windows-analysis-pool"
-  # Dedicated Linux agent pools for pull request jobs: 1ES hosted pools with
-  # no managed identity, separate from the main-only pipelines' pools.
+  # Dedicated Linux agent pools for pull request jobs: 1ES hosted pools,
+  # separate from the main-only pipelines' pools. Do not attach a Tyger
+  # identity to an agent.
   - name: linuxPool  # public network
     value: "TODO-tyger-ado-linux-pr"
   - name: linuxPoolImage

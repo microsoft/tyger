@@ -43,7 +43,9 @@
 #    variable overrides.
 # 2. GitHub connection: authorized for Tyger's pipelines only.
 # 3. Azure service connections: workload identity federation, one managed
-#    identity each, no managed identity on any agent. On each connection:
+#    identity each. Do not attach a Tyger identity to an agent. Verify
+#    platform identity permissions in the pool configuration. On each
+#    connection:
 #    - pipeline permissions: only the pipelines that use it (never "all")
 #    - Branch control: only refs/heads/main, "verify branch protection" on,
 #      "allow resources with unknown branch protection status" off
@@ -61,6 +63,13 @@
 # 6. Then prove the controls: a manual run of a non-main branch, a pull
 #    request ref and a fork must each be stopped before an agent, connection
 #    or environment is allocated.
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
 #
 # Before the first deployment, manual or automatic, disable every other
 # deployment path to these two shared environments, including the GitHub
@@ -98,10 +107,14 @@ parameters:
     default: false
 
 variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
   # Windows pool for the 1ES templates' injected source analysis.
   - name: analysisPool
     value: "TODO-windows-analysis-pool"
-  # Linux agent pools (1ES hosted pools with no managed identity) reserved for
+  # Linux agent pools (1ES hosted pools; do not attach a Tyger identity to an
+  # agent, and verify platform identity permissions in the pool
+  # configuration) reserved for
   # Tyger's main-only pipelines. Each needs a name and an image.
   - name: linuxPool  # public network
     value: "TODO-tyger-ado-linux"

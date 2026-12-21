@@ -29,6 +29,13 @@
 # permissions; its connection has Branch control for main and may delete only
 # the tyger-gpr* resource groups and their entries in shared resources.
 #
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
 # DRAFT. Values marked TODO are placeholders.
 
 name: pr-cleanup-$(Date:yyyyMMdd)$(Rev:.r)
@@ -53,6 +60,8 @@ parameters:
     default: [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
 
 variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
   # Windows pool for the 1ES templates' injected source analysis.
   - name: analysisPool
     value: "TODO-windows-analysis-pool"

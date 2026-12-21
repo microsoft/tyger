@@ -29,6 +29,13 @@
 # environments, which carry the Branch control checks. The stage conditions
 # below only fail fast; they aren't a control.
 #
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
 # Runs only reviewed code from main: extends the 1ES Official template
 # (templates/1es-pipeline.yml).
 #
@@ -77,6 +84,8 @@ parameters:
     default: true
 
 variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
   # Windows pool for the 1ES templates' injected source analysis.
   - name: analysisPool
     value: "TODO-windows-analysis-pool"

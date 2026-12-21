@@ -4,7 +4,9 @@
 # Prepares a Linux agent for one Tyger pipeline job:
 #   1. gives the job its own home, Docker, Kubernetes and Tyger directories
 #      (pair it with templates/job-cleanup.yml at the end of the job)
-#   2. fails if instance metadata returns a managed-identity token
+#   2. Check the default managed identity returned by instance metadata
+#      against the pool configuration. This check does not enumerate attached
+#      identities or establish their Azure permissions.
 #   3. checks that GOPROXY is set and does not name proxy.golang.org (the
 #      1ES Pipeline Templates set it to their module proxy)
 #   4. installs Go (version from cli/go.mod), optionally .NET (from
@@ -15,8 +17,34 @@
 # Templates (see templates/1es-pipeline.yml). Assumes the agent image provides
 # bash, git, curl, tar, make, jq and envsubst (gettext-base), plus whichever
 # optional tools the job asks for.
+#
+# The identity check is a guard against configuration mistakes, such as a
+# Tyger identity attached to a pool. Pull request runs use the pull request's
+# own YAML, which can remove the check, so it is not a control against
+# malicious changes. The expected identity comes from the Azure DevOps variable
+# group tyger-pool-identity (TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId), never from this repository.
 
 parameters:
+  # Pass when instance metadata reports no identity at all (HTTP 400,
+  # "Identity not found"). 1ES hosted pools always return their platform
+  # identity, so this stays false for them.
+  - name: poolExpectsNoIdentity
+    type: boolean
+    default: false
+  # Discovery only: report the default identity's tenant and principal IDs, then fail.
+  - name: reportAgentIdentity
+    type: boolean
+    default: false
+  # Tyger's development subscription (deploy/config/microsoft/cloudconfig.yml)
+  # and second test tenant (deploy/config/microsoft/accesscontrol-legacy-org.yml).
+  # The agent's default identity must belong to neither.
+  - name: devSubscriptionId
+    type: string
+    default: "87d8acb3-5176-4651-b457-6ab9cefd8e3d"
+  - name: testTenantId
+    type: string
+    default: "76d3279b-830e-4bea-baf8-12863cdeba4c"
   # Install the .NET SDK pinned in server/global.json. Only for jobs that
   # build or test the C# code on the agent; image builds do it inside Docker.
   - name: dotnet
@@ -65,20 +93,118 @@ steps:
       echo "##vso[task.setvariable variable=TYGER_CACHE_FILE]${job_dir}/tyger/cache.yaml"
     displayName: Give this job its own home and config directories
 
-  # Fail if the instance metadata endpoint returns a managed-identity token.
-  # Other responses do not establish that the agent has no identity; verify
-  # that separately in the pool configuration.
+  # Check the default managed identity returned by instance metadata against
+  # the pool configuration. This check does not enumerate attached identities
+  # or establish their Azure permissions.
+  # It is a guard against configuration mistakes, not against malicious
+  # changes. It fails on anything unclear. The token stays in memory, is passed
+  # to jq on standard input and is never printed; only report mode prints the
+  # tenant and principal IDs.
   - bash: |
+      # shellcheck disable=SC2016 # The jq programs use jq's own $variables.
+      set +x
       set -euo pipefail
-      imds_status="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 -H 'Metadata: true' \
-        'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/' \
-        2>/dev/null || true)"
-      echo "Managed-identity probe: HTTP ${imds_status:-000}"
-      if [[ "${imds_status}" == "200" ]]; then
-        echo "##vso[task.logissue type=error]This agent has an Azure managed identity. Tyger's pool agents must not carry one."
+
+      fail() {
+        echo "##vso[task.logissue type=error]$*"
         exit 1
+      }
+      # Azure Pipelines renders boolean parameters as True/False. Normalize
+      # them to the literals true/false; anything else stops the check.
+      export POOL_EXPECTS_NO_IDENTITY="${POOL_EXPECTS_NO_IDENTITY:-}"
+      export POOL_EXPECTS_NO_IDENTITY="${POOL_EXPECTS_NO_IDENTITY,,}"
+      export REPORT_AGENT_IDENTITY="${REPORT_AGENT_IDENTITY:-}"
+      export REPORT_AGENT_IDENTITY="${REPORT_AGENT_IDENTITY,,}"
+      for flag in "${POOL_EXPECTS_NO_IDENTITY}" "${REPORT_AGENT_IDENTITY}"; do
+        if [[ "${flag}" != "true" && "${flag}" != "false" ]]; then
+          fail "poolExpectsNoIdentity and reportAgentIdentity must be true or false."
+        fi
+      done
+      uuid_re='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+
+      if [[ "${REPORT_AGENT_IDENTITY}" != "true" && "${POOL_EXPECTS_NO_IDENTITY}" != "true" ]] \
+        && ! { [[ "${EXPECTED_TENANT_ID:-}" =~ ${uuid_re} ]] && [[ "${EXPECTED_PRINCIPAL_ID:-}" =~ ${uuid_re} ]]; }; then
+        fail "Set TygerPoolPlatformTenantId and TygerPoolPlatformPrincipalId in the variable group tyger-pool-identity from the verified platform identity."
       fi
-    displayName: Check whether instance metadata returns a managed-identity token
+
+      url='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/'
+      curl_rc=0
+      response="$(curl -q --noproxy '*' -sS --connect-timeout 5 --max-time 10 -H 'Metadata: true' \
+        -w '\n%{http_code}' "${url}" 2>/dev/null)" || curl_rc=$?
+      status="${response##*$'\n'}"
+      if (( curl_rc != 0 )) || ! [[ "${status}" =~ ^[0-9]{3}$ ]]; then
+        response=""
+        fail "Instance metadata gave no usable response (curl exit ${curl_rc}); can't check the agent's identity."
+      fi
+      echo "Instance metadata: HTTP ${status}"
+
+      # Shared jq definitions. Input: the response body, a newline, then the
+      # HTTP status.
+      prelude='
+        def uuid: strings | ascii_downcase | select(test("\\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z"));
+        def b64json:
+          gsub("-"; "+") | gsub("_"; "/")
+          | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson | objects;
+        def claims:
+          strings | split(".")
+          | select(length == 3 and all(.[];
+              test("\\A[A-Za-z0-9_-]+\\z") and (length % 4 != 1)))
+          | . as $parts | ($parts[0] | b64json) as $header | $parts[1] | b64json;
+        def mirid_subscription:
+          strings | capture("\\A/subscriptions/(?<s>[^/]+)/"; "i") | .s | uuid;
+        (env.TYGER_DEV_SUBSCRIPTION_ID | uuid) as $dev
+        | (env.TYGER_TEST_TENANT_ID | uuid) as $test
+        | split("\n") | .[-1] as $status | (.[0:-1] | join("\n") | fromjson) as $body
+      '
+
+      if [[ "${REPORT_AGENT_IDENTITY}" == "true" ]]; then
+        report=""
+        if [[ "${status}" == "200" ]]; then
+          report="$(printf '%s' "${response}" | jq -e -r -R -s "${prelude}"'
+            | $body.access_token | claims
+            | (.tid | uuid) as $tid | (.oid | uuid) as $oid
+            | "tid=\($tid) oid=\($oid)"' 2>/dev/null)" || report=""
+        fi
+        response=""
+        if [[ -n "${report}" ]]; then
+          echo "Agent default identity: ${report}"
+        else
+          echo "No identity to report (HTTP ${status}, or the token couldn't be read)."
+        fi
+        fail "reportAgentIdentity is set: report mode always fails the run."
+      fi
+
+      if printf '%s' "${response}" | jq -e -R -s "${prelude}"'
+          | if $status == "400" then
+              env.POOL_EXPECTS_NO_IDENTITY == "true"
+              and $body.error == "invalid_request" and $body.error_description == "Identity not found"
+            elif $status == "200" then
+              (env.EXPECTED_TENANT_ID | uuid) as $want_tid
+              | (env.EXPECTED_PRINCIPAL_ID | uuid) as $want_oid
+              | $body.access_token | claims
+              | (.tid | uuid) as $tid | (.oid | uuid) as $oid
+              | (.xms_mirid | mirid_subscription) as $sub
+              | env.POOL_EXPECTS_NO_IDENTITY == "false"
+                and $tid == $want_tid and $oid == $want_oid and $tid != $test and $sub != $dev
+            else false end' >/dev/null 2>&1; then
+        response=""
+        if [[ "${status}" == "200" ]]; then
+          echo "The agent's default managed identity matches the pool configuration."
+        else
+          echo "Instance metadata reports no identity, as the pool configuration expects."
+        fi
+      else
+        response=""
+        fail "The agent's default managed identity doesn't match the pool configuration, or the metadata response was inconclusive (HTTP ${status})."
+      fi
+    displayName: Check the agent's default managed identity against the pool configuration
+    env:
+      EXPECTED_TENANT_ID: $(TygerPoolPlatformTenantId)
+      EXPECTED_PRINCIPAL_ID: $(TygerPoolPlatformPrincipalId)
+      POOL_EXPECTS_NO_IDENTITY: ${{ parameters.poolExpectsNoIdentity }}
+      REPORT_AGENT_IDENTITY: ${{ parameters.reportAgentIdentity }}
+      TYGER_DEV_SUBSCRIPTION_ID: ${{ parameters.devSubscriptionId }}
+      TYGER_TEST_TENANT_ID: ${{ parameters.testTenantId }}
 
   - ${{ if eq(parameters.goProxy, true) }}:
       - bash: |

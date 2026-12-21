@@ -8,9 +8,11 @@
 #   - Azure DevOps can check out this repository
 #   - dependencies restore and the container images build locally under the
 #     configured network policy (never pushed)
-#   - instance metadata returns no managed-identity token, and the agent has
-#     every tool the cloud pipelines need (Docker with buildx and compose,
-#     the Azure CLI, PowerShell, psql, Go, .NET, yq)
+#   - Check the default managed identity returned by instance metadata
+#     against the pool configuration. This check does not enumerate attached
+#     identities or establish their Azure permissions.
+#   - the agent has every tool the cloud pipelines need (Docker with buildx
+#     and compose, the Azure CLI, PowerShell, psql, Go, .NET, yq)
 #   - Tyger builds, unit-tests and renders its configuration on that image
 #
 # Build and test locally without an Azure deployment connection or registry push. Checkout and package restore may use job-scoped credentials.
@@ -21,6 +23,13 @@
 # pool built from that image), and analysisPool for the Windows pool that runs
 # the templates' injected source analysis. The run stops before any job if a
 # value still starts with "TODO-".
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
 #
 # It builds code from any branch, so it extends the 1ES Unofficial template
 # (templates/1es-pipeline.yml).
@@ -44,6 +53,15 @@ parameters:
     displayName: Windows pool for the injected source analysis
     type: string
     default: "TODO-windows-analysis-pool"
+  # One-time discovery of the pool's platform identity (see the header).
+  - name: reportAgentIdentity
+    displayName: Report the agent's default identity, then fail the run
+    type: boolean
+    default: false
+
+variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
 
 extends:
   template: templates/1es-pipeline.yml
@@ -107,9 +125,13 @@ extends:
                     echo "HTTP status from mcr.microsoft.com: ${mcr_status}"
                   displayName: Record agent, source and network facts
 
-                # Also fails if instance metadata returns a managed-identity token.
+                # Check the default managed identity returned by instance
+                # metadata against the pool configuration. This check does not
+                # enumerate attached identities or establish their Azure
+                # permissions.
                 - template: /build/templates/setup-toolchain.yml@self
                   parameters:
+                    reportAgentIdentity: ${{ parameters.reportAgentIdentity }}
                     dotnet: true
                     docker: true
                     azureCli: true
