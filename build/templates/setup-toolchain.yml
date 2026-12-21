@@ -1,0 +1,195 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Prepares a Linux agent for one Tyger pipeline job:
+#   1. gives the job its own home, Docker, Kubernetes and Tyger directories
+#      (pair it with templates/job-cleanup.yml at the end of the job)
+#   2. fails if instance metadata returns a managed-identity token
+#   3. checks that GOPROXY is set and does not name proxy.golang.org (the
+#      1ES Pipeline Templates set it to their module proxy)
+#   4. installs Go (version from cli/go.mod), optionally .NET (from
+#      server/global.json), and yq (pinned, checked against its SHA-256)
+#   5. fails if any tool the job needs is missing
+#
+# Used by every pipeline in build/, all of which extend the 1ES Pipeline
+# Templates (see templates/1es-pipeline.yml). Assumes the agent image provides
+# bash, git, curl, tar, make, jq and envsubst (gettext-base), plus whichever
+# optional tools the job asks for.
+
+parameters:
+  # Install the .NET SDK pinned in server/global.json. Only for jobs that
+  # build or test the C# code on the agent; image builds do it inside Docker.
+  - name: dotnet
+    type: boolean
+    default: false
+  # Require Docker with the buildx and compose plugins, and a running daemon.
+  # Needed for image builds, registry sign-in and the proxy integration tests.
+  - name: docker
+    type: boolean
+    default: false
+  # Require the Azure CLI.
+  - name: azureCli
+    type: boolean
+    default: true
+  # Require PowerShell (pwsh). One data-plane integration test runs it.
+  - name: pwsh
+    type: boolean
+    default: false
+  # Require the PostgreSQL client (psql). The cloud-migrations test uses it.
+  - name: psql
+    type: boolean
+    default: false
+  # Require GOPROXY to be set. The 1ES Pipeline Templates set it when the
+  # pipeline enables featureFlags.golang.internalModuleProxy.
+  - name: goProxy
+    type: boolean
+    default: true
+
+steps:
+  # Agent.TempDirectory is emptied after every job. Everything a job signs in
+  # with or downloads (Docker registry credentials, kubeconfig, the Tyger
+  # login cache, the legacy test certificate, which the Makefile saves in
+  # $HOME) lands under it, never in the agent account's real home directory.
+  - bash: |
+      set -euo pipefail
+      job_dir="${AGENT_TEMPDIRECTORY}/tyger-job"
+      rm -rf "${job_dir}"
+      mkdir -p "${job_dir}"
+      chmod 700 "${job_dir}"
+      mkdir -p "${job_dir}/home" "${job_dir}/docker" "${job_dir}/kube" "${job_dir}/tyger"
+      # Host Go commands can print the proxy URL on failure. Use a URL safe to log and supply authentication separately with a job-scoped credential provider. Do not copy the agent account's credential files.
+      echo "##vso[task.setvariable variable=TYGER_JOB_DIR]${job_dir}"
+      echo "##vso[task.setvariable variable=HOME]${job_dir}/home"
+      echo "##vso[task.setvariable variable=DOCKER_CONFIG]${job_dir}/docker"
+      echo "##vso[task.setvariable variable=KUBECONFIG]${job_dir}/kube/config"
+      echo "##vso[task.setvariable variable=TYGER_CACHE_FILE]${job_dir}/tyger/cache.yaml"
+    displayName: Give this job its own home and config directories
+
+  # Fail if the instance metadata endpoint returns a managed-identity token.
+  # Other responses do not establish that the agent has no identity; verify
+  # that separately in the pool configuration.
+  - bash: |
+      set -euo pipefail
+      imds_status="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 -H 'Metadata: true' \
+        'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/' \
+        2>/dev/null || true)"
+      echo "Managed-identity probe: HTTP ${imds_status:-000}"
+      if [[ "${imds_status}" == "200" ]]; then
+        echo "##vso[task.logissue type=error]This agent has an Azure managed identity. Tyger's pool agents must not carry one."
+        exit 1
+      fi
+    displayName: Check whether instance metadata returns a managed-identity token
+
+  - ${{ if eq(parameters.goProxy, true) }}:
+      - bash: |
+          set -euo pipefail
+          # Never print the values: they may carry credentials.
+          if [[ -z "${GOPROXY:-}" || "${GOPROXY}" == *proxy.golang.org* ]]; then
+            echo "##vso[task.logissue type=error]GOPROXY isn't set to the internal module proxy."
+            exit 1
+          fi
+          echo "GOPROXY is set and does not name proxy.golang.org."
+        displayName: Check the Go module proxy
+
+  - bash: |
+      set -euo pipefail
+      go_version="$(awk '/^go /{print $2; exit}' cli/go.mod)"
+      if [[ -z "${go_version}" ]]; then
+        echo "##vso[task.logissue type=error]Could not read the Go version from cli/go.mod"
+        exit 1
+      fi
+      echo "Go version from cli/go.mod: ${go_version}"
+      echo "##vso[task.setvariable variable=tygerGoVersion]${go_version}"
+    displayName: Read Go version from cli/go.mod
+
+  - task: GoTool@0
+    displayName: Install Go
+    inputs:
+      version: $(tygerGoVersion)
+
+  - ${{ if eq(parameters.dotnet, true) }}:
+      - task: UseDotNet@2
+        displayName: Install .NET SDK from server/global.json
+        inputs:
+          packageType: sdk
+          useGlobalJson: true
+          workingDirectory: server
+
+  - bash: |
+      set -euo pipefail
+
+      # `make install-cli` installs tyger, tyger-proxy and buffer-sidecar here.
+      gopath_bin="$(go env GOPATH)/bin"
+      mkdir -p "${gopath_bin}"
+      echo "##vso[task.prependpath]${gopath_bin}"
+
+      # yq: same version as .devcontainer/install-tools.sh, checked against the
+      # SHA-256 published with that release.
+      yq_version="v4.47.2"
+      yq_sha256="76453f017fedde0d1c0fbfa7565376f6abc183305d379a9be5b7b6efc049ad48"
+      if ! command -v yq >/dev/null 2>&1 || [[ "$(yq --version)" != *"${yq_version}"* ]]; then
+        tools_dir="${TYGER_JOB_DIR}/tools"
+        mkdir -p "${tools_dir}"
+        archive="${tools_dir}/yq_linux_amd64.tar.gz"
+        curl -sSfL --retry 3 -o "${archive}" \
+          "https://github.com/mikefarah/yq/releases/download/${yq_version}/yq_linux_amd64.tar.gz"
+        echo "${yq_sha256}  ${archive}" | sha256sum --check --strict
+        tar -xzf "${archive}" -C "${tools_dir}" ./yq_linux_amd64
+        mv "${tools_dir}/yq_linux_amd64" "${tools_dir}/yq"
+        chmod +x "${tools_dir}/yq"
+        echo "##vso[task.prependpath]${tools_dir}"
+      fi
+    displayName: Add Go bin directory to PATH and install yq
+
+  - bash: |
+      set -euo pipefail
+
+      # The isolation step must have taken effect for this and later steps.
+      if [[ -z "${TYGER_JOB_DIR:-}" || "${HOME}" != "${TYGER_JOB_DIR}/home" \
+        || "${DOCKER_CONFIG:-}" != "${TYGER_JOB_DIR}/docker" ]]; then
+        echo "##vso[task.logissue type=error]This job's home and config directories aren't isolated."
+        exit 1
+      fi
+
+      tools=(bash git curl tar make jq envsubst realpath sha256sum go yq)
+      [[ "${NEED_DOTNET,,}" == "true" ]] && tools+=(dotnet)
+      [[ "${NEED_DOCKER,,}" == "true" ]] && tools+=(docker)
+      [[ "${NEED_AZ,,}" == "true" ]] && tools+=(az)
+      [[ "${NEED_PWSH,,}" == "true" ]] && tools+=(pwsh)
+      [[ "${NEED_PSQL,,}" == "true" ]] && tools+=(psql)
+
+      missing=()
+      for tool in "${tools[@]}"; do
+        command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+      done
+      # Docker plugins are looked up in DOCKER_CONFIG too, so check them after
+      # isolation: plugins installed only in the agent account's home are lost.
+      if [[ "${NEED_DOCKER,,}" == "true" ]] && command -v docker >/dev/null 2>&1; then
+        docker buildx version >/dev/null 2>&1 || missing+=("docker buildx")
+        docker compose version >/dev/null 2>&1 || missing+=("docker compose")
+        docker info >/dev/null 2>&1 || missing+=("a running Docker daemon")
+      fi
+      if (( ${#missing[@]} > 0 )); then
+        echo "##vso[task.logissue type=error]Missing on this agent: ${missing[*]}." \
+          "Add them to the pool image or install them in this template."
+        exit 1
+      fi
+
+      go version
+      yq --version
+      if [[ "${NEED_DOTNET,,}" == "true" ]]; then dotnet --version; fi
+      if [[ "${NEED_DOCKER,,}" == "true" ]]; then
+        docker version --format 'Docker client {{.Client.Version}}, server {{.Server.Version}}'
+        docker buildx version
+        docker compose version
+      fi
+      if [[ "${NEED_AZ,,}" == "true" ]]; then az version --query '"azure-cli"' -o tsv; fi
+      if [[ "${NEED_PWSH,,}" == "true" ]]; then pwsh --version; fi
+      if [[ "${NEED_PSQL,,}" == "true" ]]; then psql --version; fi
+    displayName: Check toolchain
+    env:
+      NEED_DOTNET: ${{ parameters.dotnet }}
+      NEED_DOCKER: ${{ parameters.docker }}
+      NEED_AZ: ${{ parameters.azureCli }}
+      NEED_PWSH: ${{ parameters.pwsh }}
+      NEED_PSQL: ${{ parameters.psql }}

@@ -1,0 +1,130 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# A deployment job that installs already-built images into one shared Tyger
+# environment, with the Tyger CLI's installer commands. It never signs in to
+# Tyger and never builds or pushes images, so it needs neither the test apps
+# nor Docker.
+#
+#   Preflight: build the CLI, render the configuration once, check that no
+#              other Azure operation is running on the environment's clusters.
+#              Sets the output `ready` only when all of that passed, so the
+#              stage's restore job runs only if this job may have written.
+#   Deploy:    tyger cloud install, tyger api install, tyger api migrations
+#              apply, all from the same rendered configuration; then check
+#              each organization's API answers, and that the Azure CLI session
+#              can still get new tokens late in the step.
+#
+# jobVariables must set TYGER_ENVIRONMENT_NAME and EXPLICIT_IMAGE_TAG and, for
+# a private environment, TYGER_USE_PRIVATE_LINK=true.
+
+parameters:
+  - name: jobName
+    type: string
+  - name: displayName
+    type: string
+  - name: adoEnvironment
+    type: string
+  # A 1ES pool object: name, image and os.
+  - name: pool
+    type: object
+  - name: serviceConnection
+    type: string
+  - name: keepAzSessionActive
+    type: boolean
+    default: true
+  # Extra job variables, such as EXPLICIT_IMAGE_TAG mapped from the Build
+  # stage's output.
+  - name: jobVariables
+    type: object
+    default: {}
+  # Raise the CPU and GPU node pools' minimums for the tests that follow
+  # (TYGER_MIN_NODE_COUNT). Empty keeps the configuration's own minimums.
+  - name: minNodeCount
+    type: string
+    default: ""
+  # Create the environment if it doesn't exist yet (pull request
+  # environments). Shared environments must already exist.
+  - name: allowCreate
+    type: boolean
+    default: false
+  # Any Azure resource the job doesn't otherwise request; see
+  # ci_check_fresh_token in build/scripts/ci-helpers.sh.
+  - name: freshTokenResource
+    type: string
+
+jobs:
+  - deployment: ${{ parameters.jobName }}
+    displayName: ${{ parameters.displayName }}
+    environment: ${{ parameters.adoEnvironment }}
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 120
+    variables:
+      ${{ each variable in parameters.jobVariables }}:
+        ${{ variable.key }}: ${{ variable.value }}
+      ${{ if ne(parameters.minNodeCount, '') }}:
+        TYGER_MIN_NODE_COUNT: ${{ parameters.minNodeCount }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - checkout: self
+              fetchDepth: 0
+              persistCredentials: false
+            - template: /build/templates/setup-toolchain.yml@self
+
+            - task: AzureCLI@2
+              name: Preflight
+              displayName: Render the configuration; check no other writer is active
+              inputs:
+                azureSubscription: ${{ parameters.serviceConnection }}
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  source build/scripts/ci-helpers.sh
+                  ci_require_image_tag
+
+                  make -s install-cli
+                  if [[ "$(command -v tyger)" != "$(go env GOPATH)/bin/tyger" ]]; then
+                    ci_error "The tyger on PATH isn't the one this job just built."
+                    exit 1
+                  fi
+
+                  ci_render_config "${TYGER_JOB_DIR}/environment.yml"
+                  ci_check_clusters_idle "${TYGER_JOB_DIR}/environment.yml" "${ALLOW_CREATE,,}"
+                  echo "##vso[task.setvariable variable=ready;isOutput=true]true"
+              env:
+                ALLOW_CREATE: ${{ parameters.allowCreate }}
+
+            - task: AzureCLI@2
+              displayName: tyger cloud install; tyger api install; apply migrations
+              inputs:
+                azureSubscription: ${{ parameters.serviceConnection }}
+                scriptType: bash
+                scriptLocation: inlineScript
+                keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+                inlineScript: |
+                  set -euo pipefail
+                  source build/scripts/ci-helpers.sh
+                  cfg="${TYGER_JOB_DIR}/environment.yml"
+
+                  echo "Deploying ${TYGER_ENVIRONMENT_NAME} with images tagged ${EXPLICIT_IMAGE_TAG}"
+                  tyger cloud install -f "${cfg}"
+                  tyger api install -f "${cfg}"
+                  tyger api migrations apply --latest --wait -f "${cfg}"
+
+                  # Each organization's API answers with the expected metadata.
+                  # /metadata needs no sign-in.
+                  domains="$(yq -r '.organizations[].api.domainName' "${cfg}")"
+                  while read -r domain; do
+                    curl -sSf --connect-timeout 10 --max-time 30 "https://${domain}/metadata" \
+                      | jq -e '(.apiVersions | length) > 0' >/dev/null
+                    echo "API answers: ${domain}"
+                  done <<<"${domains}"
+
+                  ci_check_fresh_token "${FRESH_TOKEN_RESOURCE}"
+              env:
+                FRESH_TOKEN_RESOURCE: ${{ parameters.freshTokenResource }}
+
+            - template: /build/templates/job-cleanup.yml@self

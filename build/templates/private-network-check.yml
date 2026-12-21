@@ -1,0 +1,199 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Jobs that check a private-network Tyger environment from both sides:
+#
+#   InsideNetwork   on the private pool, signed in as the owner identity:
+#                   the API answers, and a signed GET of a fresh buffer's blob
+#                   returns its expected content.
+#   OutsideNetwork  on a pool with no route into the private network and no
+#                   Azure identity: two public controls succeed, the API is
+#                   unreachable, and the SAME signed blob GET is refused.
+#
+# jobVariables must set TYGER_ENVIRONMENT_NAME and TYGER_USE_PRIVATE_LINK=true;
+# the pipeline sets TYGER_AUTH_METHOD. The signed URL is a credential: it is registered as a
+# secret before use, passed only as a secret output, and never printed.
+
+parameters:
+  # 1ES pool objects: name, image and os.
+  - name: privatePool
+    type: object
+  - name: probePool
+    type: object
+  - name: ownerServiceConnection
+    type: string
+  - name: keepAzSessionActive
+    type: boolean
+    default: true
+  - name: dependsOn
+    type: object
+    default: []
+  # Also run `make basic-test-no-up` (a short Tyger run) inside the network.
+  - name: runBasicTest
+    type: boolean
+    default: true
+  # A small, public, non-secret Azure Storage blob that any internet client
+  # can GET (HTTP 200). It shows the outside agent can reach Azure Storage, so
+  # a refusal of the private blob means something.
+  - name: publicStorageControlUrl
+    type: string
+  # Extra variables for the InsideNetwork job, such as EXPLICIT_IMAGE_TAG.
+  - name: jobVariables
+    type: object
+    default: {}
+
+jobs:
+  - job: InsideNetwork
+    displayName: Inside the network - API and a signed blob GET
+    dependsOn: ${{ parameters.dependsOn }}
+    pool: ${{ parameters.privatePool }}
+    timeoutInMinutes: 45
+    variables:
+      ${{ each variable in parameters.jobVariables }}:
+        ${{ variable.key }}: ${{ variable.value }}
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+      - template: /build/templates/setup-toolchain.yml@self
+      - task: AzureCLI@2
+        name: Capture
+        displayName: Sign in as owner; check the API and a fresh buffer's blob
+        inputs:
+          azureSubscription: ${{ parameters.ownerServiceConnection }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          inlineScript: |
+            set -euo pipefail
+            source build/scripts/ci-helpers.sh
+
+            ci_tyger_sign_in lamna '["owner"]'
+            if [[ "${RUN_BASIC_TEST,,}" == "true" ]]; then
+              make -s basic-test-no-up
+            fi
+
+            tyger_url="$(make -s get-tyger-url)"
+            metadata="${TYGER_JOB_DIR}/metadata.json"
+            curl -sSf --connect-timeout 10 --max-time 30 -o "${metadata}" "${tyger_url}/metadata"
+            jq -e '.rbacEnabled == true and (.apiVersions | length) > 0' "${metadata}" >/dev/null
+            echo "Inside: API metadata readable and as expected."
+
+            buffer_id="$(tyger buffer create)"
+            echo "network check" | tyger buffer write "${buffer_id}"
+            # One hour covers waiting for the outside agent.
+            sas_url="$(tyger buffer access "${buffer_id}" --access-ttl 0.01:00:00)"
+            echo "##vso[task.setsecret]${sas_url}"
+            blob_url="$(ci_signed_blob_url "${sas_url}")"
+            echo "##vso[task.setsecret]${blob_url}"
+
+            body="${TYGER_JOB_DIR}/blob-body"
+            read -r code status err <<<"$(ci_http_get "${blob_url}" "${body}")"
+            echo "Inside: signed blob GET gave curl exit ${code}, HTTP ${status}, error code ${err}"
+            if [[ "${code}" != "0" || "${status}" != "200" ]] \
+              || ! jq -e '.status == "complete"' "${body}" >/dev/null 2>&1; then
+              ci_error "The signed blob GET didn't return the expected content inside the network."
+              exit 1
+            fi
+            echo "Inside: signed blob GET returned the expected content."
+
+            # The outside agent must make its request before this time.
+            echo "##vso[task.setvariable variable=notAfter;isOutput=true]$(( $(date +%s) + 50 * 60 ))"
+            echo "##vso[task.setvariable variable=blobUrl;isOutput=true;issecret=true]${blob_url}"
+            echo "##vso[task.setvariable variable=tygerUrl;isOutput=true]${tyger_url}"
+        env:
+          RUN_BASIC_TEST: ${{ parameters.runBasicTest }}
+      - template: /build/templates/job-cleanup.yml@self
+
+  # This job checks out no code and uses no Azure service connection.
+  - job: OutsideNetwork
+    displayName: Outside the network - same blob GET refused, API unreachable
+    dependsOn: InsideNetwork
+    pool: ${{ parameters.probePool }}
+    timeoutInMinutes: 15
+    variables:
+      tygerUrl: $[ dependencies.InsideNetwork.outputs['Capture.tygerUrl'] ]
+      blobUrl: $[ dependencies.InsideNetwork.outputs['Capture.blobUrl'] ]
+      notAfter: $[ dependencies.InsideNetwork.outputs['Capture.notAfter'] ]
+    steps:
+      - checkout: none
+      - bash: |
+          set -uo pipefail
+          body="$(mktemp)"
+          trap 'rm -f "${body}"' EXIT
+
+          if [[ -z "${TYGER_URL}" || -z "${BLOB_URL}" || ! "${NOT_AFTER}" =~ ^[0-9]+$ ]]; then
+            echo "##vso[task.logissue type=error]Missing outputs from the InsideNetwork job."
+            exit 1
+          fi
+          if (( $(date +%s) > NOT_AFTER )); then
+            echo "##vso[task.logissue type=error]Inconclusive: the signed URL may have expired before this job started."
+            exit 1
+          fi
+
+          # One bounded GET; prints curl's exit code, the HTTP status and the
+          # storage error code, never the URL or the body.
+          get() {
+            local url="$1" headers status code err
+            headers="$(mktemp)"
+            status="$(curl -sS -o "${body}" -D "${headers}" -w '%{http_code}' \
+              --connect-timeout 10 --max-time 30 "${url}" 2>/dev/null)" && code=0 || code=$?
+            err="$(tr -d '\r' <"${headers}" | awk -F': ' 'tolower($1)=="x-ms-error-code"{print $2}')"
+            rm -f "${headers}"
+            echo "${code} ${status:-000} ${err:-none}"
+          }
+          # curl reported a DNS, connection, timeout or TLS failure.
+          is_network_error() { [[ " 6 7 28 35 " == *" $1 "* ]]; }
+
+          # Controls: without them, a refusal below proves nothing.
+          read -r code status err <<<"$(get https://mcr.microsoft.com/v2/)"
+          echo "Control 1 (public internet): curl exit ${code}, HTTP ${status}"
+          if [[ "${code}" != "0" ]]; then
+            echo "##vso[task.logissue type=error]Inconclusive: the public internet control failed."
+            exit 1
+          fi
+          if [[ "${STORAGE_CONTROL_URL}" == TODO* ]]; then
+            echo "##vso[task.logissue type=error]Inconclusive: the public storage control URL isn't configured."
+            exit 1
+          fi
+          read -r code status err <<<"$(get "${STORAGE_CONTROL_URL}")"
+          echo "Control 2 (public Azure Storage blob GET): curl exit ${code}, HTTP ${status}"
+          if [[ "${code}" != "0" || "${status}" != "200" ]]; then
+            echo "##vso[task.logissue type=error]Inconclusive: the public storage control failed."
+            exit 1
+          fi
+
+          failed=false
+
+          read -r code status err <<<"$(get "${TYGER_URL}/metadata")"
+          echo "Tyger API: curl exit ${code}, HTTP ${status}"
+          if ! is_network_error "${code}"; then
+            echo "##vso[task.logissue type=error]Unexpected result from the outside API request; see the curl exit code and HTTP status."
+            failed=true
+          fi
+
+          # Repeat the signed read that succeeded inside. Accept a connection
+          # failure or HTTP 403 with AuthorizationFailure; report any other
+          # result as unexpected.
+          read -r code status err <<<"$(get "${BLOB_URL}")"
+          echo "Signed blob GET: curl exit ${code}, HTTP ${status}, error code ${err}"
+          if is_network_error "${code}"; then
+            echo "The outside agent did not complete the signed read."
+          elif [[ "${status}" == "403" && "${err}" == "AuthorizationFailure" ]]; then
+            echo "Azure Storage returned HTTP 403 AuthorizationFailure."
+          elif [[ "${status}" == "200" ]]; then
+            echo "##vso[task.logissue type=error]The private blob was readable from outside the network."
+            failed=true
+          else
+            echo "##vso[task.logissue type=error]Inconclusive: unexpected response to the signed blob GET."
+            failed=true
+          fi
+
+          [[ "${failed}" == "false" ]]
+        displayName: Probe from outside the network
+        env:
+          TYGER_URL: $(tygerUrl)
+          # Secret variables reach scripts only when mapped explicitly.
+          BLOB_URL: $(blobUrl)
+          NOT_AFTER: $(notAfter)
+          STORAGE_CONTROL_URL: ${{ parameters.publicStorageControlUrl }}

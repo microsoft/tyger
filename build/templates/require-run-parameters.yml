@@ -1,0 +1,15 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Stops a pipeline while it compiles, before any job is queued. Insert it only
+# when a required run parameter is missing. Azure DevOps rejects the value of
+# `problem`, because it isn't one of the allowed values, and shows it in the
+# error, so pass a message that says what to fix.
+
+parameters:
+  - name: problem
+    type: string
+    values:
+      - none
+
+stages: []

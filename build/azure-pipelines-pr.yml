@@ -1,0 +1,198 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Tyger: pull request cloud validation pipeline (Azure Pipelines).
+#
+# Each run builds its own images and tests them in a reusable environment pair selected by PR number.
+#
+# Environments: pull request N uses slot S = (N mod 15) + 38 and deploys to
+# tyger-gprS (public network) and tyger-gprSpriv (private network). Names are
+# reused so that new pull requests don't request new TLS certificates. Pull
+# requests whose numbers share a slot take turns: each slot has its own Azure
+# DevOps environment with an Exclusive lock, held by one stage per slot.
+# Builds run outside the lock and can overlap. The Build stage's Plan job
+# picks the slot; the other slots' stages are skipped.
+# Cleanup checks for open PRs mapped to the slot before uninstalling its environments.
+#
+# This pipeline builds code that hasn't been merged, so it extends the 1ES
+# Unofficial template (templates/1es-pipeline.yml) and uses its own pools,
+# service connections and environments, scoped to pull request environments.
+#
+# DRAFT. Every value marked TODO is a placeholder. Until they exist the
+# pipeline can't run.
+#
+# -----------------------------------------------------------------------------
+# What must be configured in Azure DevOps (not expressible in this file)
+# -----------------------------------------------------------------------------
+# A pull request's run uses the YAML in that pull request, so a pull request
+# can change any step in this file. What limits it is configured on the
+# pipeline and its resources:
+#
+# Maintainers: verify the project and pipeline fork settings before enabling
+# cloud runs. A comment requests a build; it does not attest to code review.
+# Review the exact revision that will run, including its build and deployment
+# code. Require a new review for later revisions. If this policy cannot be
+# enforced, leave credentialed fork builds disabled and use the manual guide.
+#
+# PR code runs with the permissions of each connection it receives. Use
+# dedicated PR agents and identities. The build identity must not be able to
+# replace images used by main. Verify the scope of deployment, registry,
+# vault, network and Tyger access outside the PR's YAML. The checked-in role
+# configuration is shared across environments; a separate connection name
+# does not isolate a Tyger role. Do not authorize PR runs with main access.
+#
+# Other setup:
+# - Environments: one per slot (TODO-tyger-pr-slot-38 to -52), each with an
+#   Exclusive lock check, used by this pipeline and by
+#   azure-pipelines-pr-cleanup.yml. The lock coordinates the stages that use
+#   it; it is not a permission boundary.
+# - Before enabling this pipeline, make sure nothing else deploys to or
+#   deletes the tyger-gpr* environments without the slot locks: GitHub
+#   Actions must not deploy pull requests to them, and
+#   .github/workflows/delete-pr-environments.yml must be deleted in favor of
+#   azure-pipelines-pr-cleanup.yml.
+# - Make this pipeline's result a required status check on main in GitHub,
+#   once it is reliable.
+# -----------------------------------------------------------------------------
+
+name: pr-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Pushes do not trigger this definition. The separate main pipeline is currently manual.
+trigger: none
+
+pr:
+  branches:
+    include:
+      - "*"
+  # A new push does not cancel an earlier run. The configured slot lock serializes deployment stages, not builds.
+  autoCancel: false
+
+parameters:
+  - name: keepAzSessionActive
+    displayName: Keep the Azure CLI session active in long steps
+    type: boolean
+    default: true
+
+  # The legacy suite is opt-in, as in the main pipeline.
+  - name: runLegacySuite
+    displayName: Run the legacy organization's tests
+    type: boolean
+    default: false
+
+  # The environment slots: (pull request number mod 15) + 38. Must match
+  # ci_pr_environment_slot in scripts/ci-helpers.sh.
+  - name: prSlots
+    displayName: Pull request environment slots (don't change)
+    type: object
+    default: [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
+
+variables:
+  # Windows pool for the 1ES templates' injected source analysis.
+  - name: analysisPool
+    value: "TODO-windows-analysis-pool"
+  # Dedicated Linux agent pools for pull request jobs: 1ES hosted pools with
+  # no managed identity, separate from the main-only pipelines' pools.
+  - name: linuxPool  # public network
+    value: "TODO-tyger-ado-linux-pr"
+  - name: linuxPoolImage
+    value: "TODO-tyger-linux-image"
+  - name: privatePool  # inside the private network that hosts the priv environments
+    value: "TODO-tyger-ado-linux-private-pr"
+  - name: privatePoolImage
+    value: "TODO-tyger-linux-image"
+  - name: probePool  # no route into the private network
+    value: "TODO-tyger-ado-linux-pr"
+  - name: probePoolImage
+    value: "TODO-tyger-linux-image"
+
+  # Azure service connections for pull request runs only (see the header).
+  - name: buildServiceConnection
+    value: "TODO-tyger-pr-build"
+  - name: deployServiceConnection
+    value: "TODO-tyger-pr-deploy"
+  - name: testOwnerServiceConnection
+    value: "TODO-tyger-pr-test-owner"
+  - name: testContributorServiceConnection
+    value: "TODO-tyger-pr-test-contributor"
+  - name: testOperatorServiceConnection
+    value: "TODO-tyger-pr-test-operator"
+  - name: testLegacyServiceConnection
+    value: "TODO-tyger-pr-test-legacy"
+
+  # Azure DevOps environments: this prefix plus the slot number.
+  - name: prAdoEnvironmentPrefix
+    value: "TODO-tyger-pr-slot-"
+
+  - name: publicStorageControlUrl
+    value: "TODO-public-storage-control-blob-url"
+  - name: operatorTests
+    value: "TestServerLogs|TestCloudMigrations"
+  - name: freshTokenResource
+    value: "https://monitor.azure.com/"
+  - name: TYGER_AUTH_METHOD
+    value: az
+
+extends:
+  template: templates/1es-pipeline.yml
+  parameters:
+    official: false
+    analysisPool: ${{ variables.analysisPool }}
+    gitHubPullRequests: true
+    stages:
+      - template: /build/templates/build-stage.yml@self
+        parameters:
+          pool:
+            name: ${{ variables.linuxPool }}
+            image: ${{ variables.linuxPoolImage }}
+            os: linux
+          buildServiceConnection: ${{ variables.buildServiceConnection }}
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          condition: eq(variables['Build.Reason'], 'PullRequest')
+          pullRequestSlots: ${{ parameters.prSlots }}
+
+      # One stage per slot; only the pull request's slot runs. The stage
+      # holds the slot's lock for both environments, from deploy to restore.
+      - ${{ each slot in parameters.prSlots }}:
+          - stage: PrSlot${{ slot }}
+            displayName: Deploy and test tyger-gpr${{ slot }} and tyger-gpr${{ slot }}priv
+            dependsOn: Build
+            condition: and(succeeded(), eq(dependencies.Build.outputs['Plan.Slot.prSlot'], '${{ slot }}'))
+            lockBehavior: sequential
+            jobs:
+              - template: /build/templates/public-environment-jobs.yml@self
+                parameters:
+                  environmentName: tyger-gpr${{ slot }}
+                  adoEnvironment: ${{ variables.prAdoEnvironmentPrefix }}${{ slot }}
+                  pool:
+                    name: ${{ variables.linuxPool }}
+                    image: ${{ variables.linuxPoolImage }}
+                    os: linux
+                  deployServiceConnection: ${{ variables.deployServiceConnection }}
+                  testOwnerServiceConnection: ${{ variables.testOwnerServiceConnection }}
+                  testContributorServiceConnection: ${{ variables.testContributorServiceConnection }}
+                  testOperatorServiceConnection: ${{ variables.testOperatorServiceConnection }}
+                  testLegacyServiceConnection: ${{ variables.testLegacyServiceConnection }}
+                  runLegacySuite: ${{ parameters.runLegacySuite }}
+                  operatorTests: ${{ variables.operatorTests }}
+                  keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+                  allowCreate: true
+                  freshTokenResource: ${{ variables.freshTokenResource }}
+
+              - template: /build/templates/private-environment-jobs.yml@self
+                parameters:
+                  environmentName: tyger-gpr${{ slot }}priv
+                  adoEnvironment: ${{ variables.prAdoEnvironmentPrefix }}${{ slot }}
+                  privatePool:
+                    name: ${{ variables.privatePool }}
+                    image: ${{ variables.privatePoolImage }}
+                    os: linux
+                  probePool:
+                    name: ${{ variables.probePool }}
+                    image: ${{ variables.probePoolImage }}
+                    os: linux
+                  deployServiceConnection: ${{ variables.deployServiceConnection }}
+                  testOwnerServiceConnection: ${{ variables.testOwnerServiceConnection }}
+                  keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+                  allowCreate: true
+                  freshTokenResource: ${{ variables.freshTokenResource }}
+                  publicStorageControlUrl: ${{ variables.publicStorageControlUrl }}
