@@ -38,11 +38,6 @@ parameters:
   - name: jobVariables
     type: object
     default: {}
-  # Raise the CPU and GPU node pools' minimums for the tests that follow
-  # (TYGER_MIN_NODE_COUNT). Empty keeps the configuration's own minimums.
-  - name: minNodeCount
-    type: string
-    default: ""
   # Create the environment if it doesn't exist yet (pull request
   # environments). Shared environments must already exist.
   - name: allowCreate
@@ -62,8 +57,6 @@ jobs:
     variables:
       ${{ each variable in parameters.jobVariables }}:
         ${{ variable.key }}: ${{ variable.value }}
-      ${{ if ne(parameters.minNodeCount, '') }}:
-        TYGER_MIN_NODE_COUNT: ${{ parameters.minNodeCount }}
     strategy:
       runOnce:
         deploy:

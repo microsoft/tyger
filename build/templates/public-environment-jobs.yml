@@ -6,7 +6,7 @@
 # holds the environment's Azure DevOps lock (see the pipelines' headers).
 #
 #   DeployPublic     installs the Build stage's images (deploy-environment-job)
-#   TestOwner        integration tests as Tyger owner (full)
+#   TestOwner        integration tests as Tyger owner (GPU tests opt-in)
 #   TestContributor  integration tests as Tyger contributor (fast)
 #   TestOperator     the operator tests only, as an identity with no Tyger role
 #   TestLegacy       the legacy organization's tests (fast; optional)
@@ -34,6 +34,9 @@ parameters:
   - name: runLegacySuite
     type: boolean
     default: false
+  - name: runGpuTests
+    type: boolean
+    default: false
   # Tests that need operator rights rather than a Tyger role, as a go test
   # regular expression. The role-based jobs skip them; TestOperator runs only
   # them.
@@ -59,15 +62,16 @@ jobs:
       serviceConnection: ${{ parameters.deployServiceConnection }}
       keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
       allowCreate: ${{ parameters.allowCreate }}
-      minNodeCount: "1"
       freshTokenResource: ${{ parameters.freshTokenResource }}
       jobVariables:
         TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+        TYGER_MIN_CPU_NODE_COUNT: "1"
+        TYGER_MIN_GPU_NODE_COUNT: ${{ iif(parameters.runGpuTests, '1', '0') }}
         DO_NOT_BUILD_IMAGES: "true"
         EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
 
   - job: TestOwner
-    displayName: ${{ parameters.environmentName }} - tests as owner (full, minus operator tests)
+    displayName: ${{ parameters.environmentName }} - tests as owner (GPU tests enabled = ${{ parameters.runGpuTests }})
     dependsOn: DeployPublic
     pool: ${{ parameters.pool }}
     timeoutInMinutes: 120
@@ -94,10 +98,16 @@ jobs:
             set -euo pipefail
             source build/scripts/ci-helpers.sh
             ci_tyger_sign_in lamna '["owner"]'
+            skip_tests="${OPERATOR_TESTS}"
+            if [[ "${RUN_GPU_TESTS,,}" == false ]]; then
+              ci_warning "GPU coverage disabled: skipping TestGpuResourceRequirement and TestTargetGpuNodePool."
+              skip_tests+='|^(TestGpuResourceRequirement|TestTargetGpuNodePool)\z'
+            fi
             make -s integration-test-no-up \
-              INTEGRATION_TEST_FLAGS="-assert-role owner -skip '${OPERATOR_TESTS}'"
+              INTEGRATION_TEST_FLAGS="-assert-role owner -skip '${skip_tests}'"
         env:
           OPERATOR_TESTS: ${{ parameters.operatorTests }}
+          RUN_GPU_TESTS: ${{ parameters.runGpuTests }}
       - template: /build/templates/job-cleanup.yml@self
 
   - job: TestContributor

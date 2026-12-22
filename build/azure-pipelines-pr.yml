@@ -82,6 +82,11 @@ parameters:
     type: boolean
     default: true
 
+  - name: runGpuTests
+    displayName: Scale up the GPU pool and run the GPU tests
+    type: boolean
+    default: false
+
   # The legacy suite is opt-in, as in the main pipeline.
   - name: runLegacySuite
     displayName: Run the legacy organization's tests
@@ -185,6 +190,7 @@ extends:
                   testOperatorServiceConnection: ${{ variables.testOperatorServiceConnection }}
                   testLegacyServiceConnection: ${{ variables.testLegacyServiceConnection }}
                   runLegacySuite: ${{ parameters.runLegacySuite }}
+                  runGpuTests: ${{ parameters.runGpuTests }}
                   operatorTests: ${{ variables.operatorTests }}
                   keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
                   allowCreate: true
