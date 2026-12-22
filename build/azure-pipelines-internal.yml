@@ -26,9 +26,8 @@
 # templates/1es-pipeline.yml. This one uses the Official template: it runs
 # only reviewed code from main.
 #
-# DRAFT. Every value marked TODO is a placeholder, to be replaced once the
-# agent pools, service connections and environments exist. Until then the
-# pipeline can't run.
+# Draft. Provision and protect the resources named below and in
+# templates/shared-ci-resources.yml before running this pipeline.
 #
 # -----------------------------------------------------------------------------
 # What must be configured in Azure DevOps (not expressible in this file)
@@ -112,84 +111,25 @@ parameters:
     default: false
 
 variables:
-  # Expected platform identity of the agent pools (see the header).
-  - group: tyger-pool-identity
-  # Windows pool for the 1ES templates' injected source analysis.
-  - name: analysisPool
-    value: "TODO-windows-analysis-pool"
-  # Linux agent pools (1ES hosted pools; do not attach a Tyger identity to an
-  # agent, and verify platform identity permissions in the pool
-  # configuration) reserved for
-  # Tyger's main-only pipelines. Each needs a name and an image.
-  - name: linuxPool  # public network
-    value: "TODO-tyger-ado-linux"
-  - name: linuxPoolImage
-    value: "TODO-tyger-linux-image"
-  - name: privatePool  # inside the private network that hosts tygercipriv
-    value: "TODO-tyger-ado-linux-private"
-  - name: privatePoolImage
-    value: "TODO-tyger-linux-image"
-  # On a network confirmed to have no route into the private network. May be
-  # linuxPool once that is confirmed.
-  - name: probePool
-    value: "TODO-tyger-ado-linux"
-  - name: probePoolImage
-    value: "TODO-tyger-linux-image"
+  - template: templates/shared-ci-resources.yml
 
   # Azure service connections
   # Each a workload-identity-federation Azure Resource Manager connection into
   # its own managed identity, scoped as described.
   # AcrPush on the development registry.
   - name: buildServiceConnection
-    value: "TODO-tyger-ci-build"
+    value: tyger-ci-build
   # Scope this identity to installing and scaling the two shared environments.
   - name: deployServiceConnection
-    value: "TODO-tyger-ci-deploy"
-  # Tyger's owner role in the lamna organization of both environments.
-  - name: testOwnerServiceConnection
-    value: "TODO-tyger-ci-test-owner"
-  # Tyger's contributor role in the lamna organization of tygerci.
-  - name: testContributorServiceConnection
-    value: "TODO-tyger-ci-test-contributor"
-  # The operator tests (see operatorTests): no Tyger role; Kubernetes read of
-  # the server's logs in the lamna namespace; an Entra administrator of the
-  # environment's PostgreSQL server (creates and drops a temporary database);
-  # enough Azure and Kubernetes rights to run a migration job against it.
-  - name: testOperatorServiceConnection
-    value: "TODO-tyger-ci-test-operator"
-  # Reads the legacy test certificate from the development Key
-  # Vault. The vault is in the development subscription, so this identity
-  # lives in that subscription's tenant (not the legacy organization's); the
-  # certificate is what signs in to the legacy tenant.
-  - name: testLegacyServiceConnection
-    value: "TODO-tyger-ci-test-legacy"
-
-  # Azure DevOps environments
-  # Each carries an Exclusive lock check and a Branch control check.
-  - name: tygerciAdoEnvironment
-    value: "TODO-tyger-tygerci"
-  - name: tygerciprivAdoEnvironment
-    value: "TODO-tyger-tygercipriv"
-
-  # Public, non-secret blob used as the outside-network control.
-  - name: publicStorageControlUrl
-    value: "TODO-public-storage-control-blob-url"
+    value: tyger-ci-deploy
 
   # Tests that need operator rights rather than a Tyger role: TestServerLogs
   # reads the server's Kubernetes logs; TestCloudMigrations creates a database
   # and runs migrations. The role-based jobs skip them (go test -skip); the
-  # operator job runs only them. Add any new test of that kind here.
+  # operator job runs only them. Keep this in sync with the integration
+  # test harness's cloud operator selection.
   - name: operatorTests
     value: "TestServerLogs|TestCloudMigrations"
-
-  # Any Azure resource no job otherwise requests (ci_check_fresh_token).
-  - name: freshTokenResource
-    value: "https://monitor.azure.com/"
-
-  # The tests sign in to Tyger as the service connection's identity, through
-  # the Azure CLI. (The legacy organization always uses its certificate.)
-  - name: TYGER_AUTH_METHOD
-    value: az
 
 extends:
   template: templates/1es-pipeline.yml

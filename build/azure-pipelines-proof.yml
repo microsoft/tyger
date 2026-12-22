@@ -8,8 +8,8 @@
 # deploy:
 #   - each test identity signs in to Tyger through its own service connection
 #     and holds exactly its expected role (owner or contributor)
-#   - the operator signs in and reads server logs; login status reports no
-#     Tyger roles
+#   - Tyger refuses the operator for lack of roles, but the operator can
+#     read server logs through Kubernetes
 #   - a protected Tyger call succeeds after the first token expires; after 15
 #     minutes the job requests an Azure token for another resource
 #   - the legacy organization's certificate route works (optional)
@@ -39,8 +39,8 @@
 # Runs only reviewed code from main: extends the 1ES Official template
 # (templates/1es-pipeline.yml).
 #
-# Draft: replace the placeholders with the same resource names used in
-# azure-pipelines-internal.yml.
+# Provision the resources named in templates/shared-ci-resources.yml before
+# running this pipeline. A successful bring-up does not verify those checks.
 
 name: proof-$(Date:yyyyMMdd)$(Rev:.r)
 
@@ -84,44 +84,10 @@ parameters:
     default: true
 
 variables:
-  # Expected platform identity of the agent pools (see the header).
-  - group: tyger-pool-identity
-  # Windows pool for the 1ES templates' injected source analysis.
-  - name: analysisPool
-    value: "TODO-windows-analysis-pool"
-  - name: linuxPool
-    value: "TODO-tyger-ado-linux"
-  - name: linuxPoolImage
-    value: "TODO-tyger-linux-image"
-  - name: privatePool
-    value: "TODO-tyger-ado-linux-private"
-  - name: privatePoolImage
-    value: "TODO-tyger-linux-image"
-  - name: probePool
-    value: "TODO-tyger-ado-linux"
-  - name: probePoolImage
-    value: "TODO-tyger-linux-image"
-  - name: testOwnerServiceConnection
-    value: "TODO-tyger-ci-test-owner"
-  - name: testContributorServiceConnection
-    value: "TODO-tyger-ci-test-contributor"
-  - name: testOperatorServiceConnection
-    value: "TODO-tyger-ci-test-operator"
-  - name: testLegacyServiceConnection
-    value: "TODO-tyger-ci-test-legacy"
-  - name: tygerciAdoEnvironment
-    value: "TODO-tyger-tygerci"
-  - name: tygerciprivAdoEnvironment
-    value: "TODO-tyger-tygercipriv"
-  - name: publicStorageControlUrl
-    value: "TODO-public-storage-control-blob-url"
-  - name: freshTokenResource
-    value: "https://monitor.azure.com/"
+  - template: templates/shared-ci-resources.yml
   # Tests that check the signed-in identity's role.
   - name: roleTests
     value: "TestExpectedRoleAssignments|TestForbiddenOperationsWithContributorRole"
-  - name: TYGER_AUTH_METHOD
-    value: az
 
 extends:
   template: templates/1es-pipeline.yml
@@ -233,7 +199,7 @@ extends:
           # with the images the configuration names, and this pipeline doesn't
           # know which tag is deployed; the internal pipeline runs it.
           - job: SignInOperator
-            displayName: Operator sign-in and server-log access
+            displayName: Operator login refusal and server-log access
             dependsOn: HoldLockTygerCI
             pool:
               name: ${{ variables.linuxPool }}
@@ -246,7 +212,7 @@ extends:
                 persistCredentials: false
               - template: /build/templates/setup-toolchain.yml@self
               - task: AzureCLI@2
-                displayName: Sign in as operator; server-logs test
+                displayName: Check that Tyger denies login and Kubernetes allows log access
                 inputs:
                   azureSubscription: ${{ variables.testOperatorServiceConnection }}
                   scriptType: bash
@@ -254,8 +220,7 @@ extends:
                   inlineScript: |
                     set -euo pipefail
                     source build/scripts/ci-helpers.sh
-                    ci_tyger_sign_in lamna '[]'
-                    make -s integration-test-no-up INTEGRATION_TEST_FLAGS="-run 'TestServerLogs'"
+                    ci_run_operator_tests '^TestServerLogs$'
               - template: /build/templates/job-cleanup.yml@self
 
           - ${{ if eq(parameters.runLegacy, true) }}:

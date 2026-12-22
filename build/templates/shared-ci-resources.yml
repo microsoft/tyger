@@ -1,0 +1,53 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Only for the proof and post-merge pipelines on protected main. These names
+# do not grant access. Configure the resource checks before authorizing either
+# pipeline. Do not import these settings into pull request validation.
+variables:
+  - group: tyger-pool-identity
+  - name: analysisPool
+    value: Azure-Pipelines-1ESPT-ExDShared
+  - name: linuxPool
+    value: tyger-ado
+  - name: linuxPoolImage
+    value: tyger-1es-westus2
+  - name: privatePool
+    value: tyger-ado-private
+  - name: privatePoolImage
+    value: tyger-1es-westus2
+  # Verify that this pool cannot reach the private network.
+  - name: probePool
+    value: tyger-ado
+  - name: probePoolImage
+    value: tyger-1es-westus2
+
+  # Use separate workload identities. The public and private environments
+  # share an API app, so a role on that app isn't scoped to one cluster.
+  - name: testOwnerServiceConnection
+    value: tyger-ci-test-owner
+  - name: testContributorServiceConnection
+    value: tyger-ci-test-contributor
+  # No Tyger role. Proof exercises only AKS cluster user access and reads of
+  # the server deployment, pods and logs in the lamna namespace. The full job
+  # also needs Azure resource reads, Kubernetes migration job and log access,
+  # and permission to create, grant schema access to and drop a temporary
+  # PostgreSQL database.
+  - name: testOperatorServiceConnection
+    value: tyger-ci-test-operator
+  # Optional: reads the legacy certificate in the development tenant.
+  - name: testLegacyServiceConnection
+    value: tyger-ci-test-legacy
+
+  # Both pipelines must acquire the same lock for each environment.
+  - name: tygerciAdoEnvironment
+    value: tyger-ci
+  - name: tygerciprivAdoEnvironment
+    value: tyger-ci-priv
+  # The .NET release index is a small, anonymous Azure Storage blob.
+  - name: publicStorageControlUrl
+    value: https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/releases-index.json
+  - name: freshTokenResource
+    value: https://monitor.azure.com/
+  - name: TYGER_AUTH_METHOD
+    value: az

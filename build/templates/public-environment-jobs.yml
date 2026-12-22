@@ -160,7 +160,7 @@ jobs:
         parameters:
           psql: true
       - task: AzureCLI@2
-        displayName: Sign in as operator; operator tests only
+        displayName: Verify Tyger refuses operator login; run Azure operator tests
         inputs:
           azureSubscription: ${{ parameters.testOperatorServiceConnection }}
           scriptType: bash
@@ -169,10 +169,7 @@ jobs:
           inlineScript: |
             set -euo pipefail
             source build/scripts/ci-helpers.sh
-            # The test package requires a Tyger sign-in. The operator
-            # identity holds no Tyger role; check that it doesn't.
-            ci_tyger_sign_in lamna '[]'
-            make -s integration-test-no-up INTEGRATION_TEST_FLAGS="-run '${OPERATOR_TESTS}'"
+            ci_run_operator_tests "^(${OPERATOR_TESTS})$"
         env:
           OPERATOR_TESTS: ${{ parameters.operatorTests }}
       - template: /build/templates/job-cleanup.yml@self

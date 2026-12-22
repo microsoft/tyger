@@ -245,7 +245,7 @@ ci_check_node_pool_minimums() {
 # ci_tyger_sign_in ORG EXPECTED_ROLES
 # Signs in to ORG's Tyger API with this job's identity (TYGER_AUTH_METHOD),
 # then checks the server it signed in to and the roles it holds there.
-# EXPECTED_ROLES is a JSON array such as '["owner"]', '[]' for no role, or
+# EXPECTED_ROLES is a JSON array such as '["owner"]', or
 # 'any' to skip the role check. TYGER_CACHE_FILE must point into this job's
 # own directory, so no earlier sign-in can be reused.
 ci_tyger_sign_in() {
@@ -271,6 +271,24 @@ ci_tyger_sign_in() {
     return 1
   fi
   echo "Tyger sign-in and the requested role check succeeded for ${org}."
+}
+
+# Operator tests use Azure directly. A role-free identity must be refused
+# by Tyger, not signed in as an owner or contributor to satisfy test setup.
+ci_run_operator_tests() {
+  local tests="$1" url result
+  make -s install-cli || return 1
+  url="$(make -s get-tyger-url TYGER_ORG=lamna)" || return 1
+  if result="$(tyger login "${url}" --az 2>&1)"; then
+    ci_error "The operator unexpectedly signed in to Tyger."
+    return 1
+  fi
+  if [[ "${result}" != *"the principal does not have any assigned roles"* ]]; then
+    ci_error "Could not confirm that Tyger refused the operator for lack of roles."
+    return 1
+  fi
+  echo "Tyger refused the operator because it has no assigned roles."
+  (cd cli/integrationtest && go test -tags=integrationtest -count=1 -run "${tests}" -cloud-operator)
 }
 
 # ci_check_fresh_token RESOURCE

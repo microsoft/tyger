@@ -148,7 +148,7 @@ jobs:
           # Controls: without them, a refusal below proves nothing.
           read -r code status err <<<"$(get https://mcr.microsoft.com/v2/)"
           echo "Control 1 (public internet): curl exit ${code}, HTTP ${status}"
-          if [[ "${code}" != "0" ]]; then
+          if [[ "${code}" != "0" || "${status}" != "200" ]]; then
             echo "##vso[task.logissue type=error]Inconclusive: the public internet control failed."
             exit 1
           fi
