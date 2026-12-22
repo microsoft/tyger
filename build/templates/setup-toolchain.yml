@@ -16,7 +16,8 @@
 # Used by every pipeline in build/, all of which extend the 1ES Pipeline
 # Templates (see templates/1es-pipeline.yml). Assumes the agent image provides
 # bash, git, curl, tar, make, jq and envsubst (gettext-base), plus whichever
-# optional tools the job asks for.
+# optional tools the job asks for. Keep large scripts in build/scripts:
+# the PR pipeline expands this template several times in each of 15 slots.
 #
 # The identity check is a guard against configuration mistakes, such as a
 # Tyger identity attached to a pool. Pull request runs use the pull request's
@@ -100,103 +101,7 @@ steps:
   # changes. It fails on anything unclear. The token stays in memory, is passed
   # to jq on standard input and is never printed; only report mode prints the
   # tenant and principal IDs.
-  - bash: |
-      # shellcheck disable=SC2016 # The jq programs use jq's own $variables.
-      set +x
-      set -euo pipefail
-
-      fail() {
-        echo "##vso[task.logissue type=error]$*"
-        exit 1
-      }
-      # Azure Pipelines renders boolean parameters as True/False. Normalize
-      # them to the literals true/false; anything else stops the check.
-      export POOL_EXPECTS_NO_IDENTITY="${POOL_EXPECTS_NO_IDENTITY:-}"
-      export POOL_EXPECTS_NO_IDENTITY="${POOL_EXPECTS_NO_IDENTITY,,}"
-      export REPORT_AGENT_IDENTITY="${REPORT_AGENT_IDENTITY:-}"
-      export REPORT_AGENT_IDENTITY="${REPORT_AGENT_IDENTITY,,}"
-      for flag in "${POOL_EXPECTS_NO_IDENTITY}" "${REPORT_AGENT_IDENTITY}"; do
-        if [[ "${flag}" != "true" && "${flag}" != "false" ]]; then
-          fail "poolExpectsNoIdentity and reportAgentIdentity must be true or false."
-        fi
-      done
-      uuid_re='^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
-
-      if [[ "${REPORT_AGENT_IDENTITY}" != "true" && "${POOL_EXPECTS_NO_IDENTITY}" != "true" ]] \
-        && ! { [[ "${EXPECTED_TENANT_ID:-}" =~ ${uuid_re} ]] && [[ "${EXPECTED_PRINCIPAL_ID:-}" =~ ${uuid_re} ]]; }; then
-        fail "Set TygerPoolPlatformTenantId and TygerPoolPlatformPrincipalId in the variable group tyger-pool-identity from the verified platform identity."
-      fi
-
-      url='http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/'
-      curl_rc=0
-      response="$(curl -q --noproxy '*' -sS --connect-timeout 5 --max-time 10 -H 'Metadata: true' \
-        -w '\n%{http_code}' "${url}" 2>/dev/null)" || curl_rc=$?
-      status="${response##*$'\n'}"
-      if (( curl_rc != 0 )) || ! [[ "${status}" =~ ^[0-9]{3}$ ]]; then
-        response=""
-        fail "Instance metadata gave no usable response (curl exit ${curl_rc}); can't check the agent's identity."
-      fi
-      echo "Instance metadata: HTTP ${status}"
-
-      # Shared jq definitions. Input: the response body, a newline, then the
-      # HTTP status.
-      prelude='
-        def uuid: strings | ascii_downcase | select(test("\\A[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z"));
-        def b64json:
-          gsub("-"; "+") | gsub("_"; "/")
-          | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson | objects;
-        def claims:
-          strings | split(".")
-          | select(length == 3 and all(.[];
-              test("\\A[A-Za-z0-9_-]+\\z") and (length % 4 != 1)))
-          | . as $parts | ($parts[0] | b64json) as $header | $parts[1] | b64json;
-        def mirid_subscription:
-          strings | capture("\\A/subscriptions/(?<s>[^/]+)/"; "i") | .s | uuid;
-        (env.TYGER_DEV_SUBSCRIPTION_ID | uuid) as $dev
-        | (env.TYGER_TEST_TENANT_ID | uuid) as $test
-        | split("\n") | .[-1] as $status | (.[0:-1] | join("\n") | fromjson) as $body
-      '
-
-      if [[ "${REPORT_AGENT_IDENTITY}" == "true" ]]; then
-        report=""
-        if [[ "${status}" == "200" ]]; then
-          report="$(printf '%s' "${response}" | jq -e -r -R -s "${prelude}"'
-            | $body.access_token | claims
-            | (.tid | uuid) as $tid | (.oid | uuid) as $oid
-            | "tid=\($tid) oid=\($oid)"' 2>/dev/null)" || report=""
-        fi
-        response=""
-        if [[ -n "${report}" ]]; then
-          echo "Agent default identity: ${report}"
-        else
-          echo "No identity to report (HTTP ${status}, or the token couldn't be read)."
-        fi
-        fail "reportAgentIdentity is set: report mode always fails the run."
-      fi
-
-      if printf '%s' "${response}" | jq -e -R -s "${prelude}"'
-          | if $status == "400" then
-              env.POOL_EXPECTS_NO_IDENTITY == "true"
-              and $body.error == "invalid_request" and $body.error_description == "Identity not found"
-            elif $status == "200" then
-              (env.EXPECTED_TENANT_ID | uuid) as $want_tid
-              | (env.EXPECTED_PRINCIPAL_ID | uuid) as $want_oid
-              | $body.access_token | claims
-              | (.tid | uuid) as $tid | (.oid | uuid) as $oid
-              | (.xms_mirid | mirid_subscription) as $sub
-              | env.POOL_EXPECTS_NO_IDENTITY == "false"
-                and $tid == $want_tid and $oid == $want_oid and $tid != $test and $sub != $dev
-            else false end' >/dev/null 2>&1; then
-        response=""
-        if [[ "${status}" == "200" ]]; then
-          echo "The agent's default managed identity matches the pool configuration."
-        else
-          echo "Instance metadata reports no identity, as the pool configuration expects."
-        fi
-      else
-        response=""
-        fail "The agent's default managed identity doesn't match the pool configuration, or the metadata response was inconclusive (HTTP ${status})."
-      fi
+  - bash: bash build/scripts/check-agent-identity.sh
     displayName: Check the agent's default managed identity against the pool configuration
     env:
       EXPECTED_TENANT_ID: $(TygerPoolPlatformTenantId)
@@ -241,77 +146,10 @@ steps:
           useGlobalJson: true
           workingDirectory: server
 
-  - bash: |
-      set -euo pipefail
-
-      # `make install-cli` installs tyger, tyger-proxy and buffer-sidecar here.
-      gopath_bin="$(go env GOPATH)/bin"
-      mkdir -p "${gopath_bin}"
-      echo "##vso[task.prependpath]${gopath_bin}"
-
-      # yq: same version as .devcontainer/install-tools.sh, checked against the
-      # SHA-256 published with that release.
-      yq_version="v4.47.2"
-      yq_sha256="76453f017fedde0d1c0fbfa7565376f6abc183305d379a9be5b7b6efc049ad48"
-      if ! command -v yq >/dev/null 2>&1 || [[ "$(yq --version)" != *"${yq_version}"* ]]; then
-        tools_dir="${TYGER_JOB_DIR}/tools"
-        mkdir -p "${tools_dir}"
-        archive="${tools_dir}/yq_linux_amd64.tar.gz"
-        curl -sSfL --retry 3 -o "${archive}" \
-          "https://github.com/mikefarah/yq/releases/download/${yq_version}/yq_linux_amd64.tar.gz"
-        echo "${yq_sha256}  ${archive}" | sha256sum --check --strict
-        tar -xzf "${archive}" -C "${tools_dir}" ./yq_linux_amd64
-        mv "${tools_dir}/yq_linux_amd64" "${tools_dir}/yq"
-        chmod +x "${tools_dir}/yq"
-        echo "##vso[task.prependpath]${tools_dir}"
-      fi
+  - bash: bash build/scripts/install-yq.sh
     displayName: Add Go bin directory to PATH and install yq
 
-  - bash: |
-      set -euo pipefail
-
-      # The isolation step must have taken effect for this and later steps.
-      if [[ -z "${TYGER_JOB_DIR:-}" || "${HOME}" != "${TYGER_JOB_DIR}/home" \
-        || "${DOCKER_CONFIG:-}" != "${TYGER_JOB_DIR}/docker" ]]; then
-        echo "##vso[task.logissue type=error]This job's home and config directories aren't isolated."
-        exit 1
-      fi
-
-      tools=(bash git curl tar make jq envsubst realpath sha256sum go yq)
-      [[ "${NEED_DOTNET,,}" == "true" ]] && tools+=(dotnet)
-      [[ "${NEED_DOCKER,,}" == "true" ]] && tools+=(docker)
-      [[ "${NEED_AZ,,}" == "true" ]] && tools+=(az)
-      [[ "${NEED_PWSH,,}" == "true" ]] && tools+=(pwsh)
-      [[ "${NEED_PSQL,,}" == "true" ]] && tools+=(psql)
-
-      missing=()
-      for tool in "${tools[@]}"; do
-        command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
-      done
-      # Docker plugins are looked up in DOCKER_CONFIG too, so check them after
-      # isolation: plugins installed only in the agent account's home are lost.
-      if [[ "${NEED_DOCKER,,}" == "true" ]] && command -v docker >/dev/null 2>&1; then
-        docker buildx version >/dev/null 2>&1 || missing+=("docker buildx")
-        docker compose version >/dev/null 2>&1 || missing+=("docker compose")
-        docker info >/dev/null 2>&1 || missing+=("a running Docker daemon")
-      fi
-      if (( ${#missing[@]} > 0 )); then
-        echo "##vso[task.logissue type=error]Missing on this agent: ${missing[*]}." \
-          "Add them to the pool image or install them in this template."
-        exit 1
-      fi
-
-      go version
-      yq --version
-      if [[ "${NEED_DOTNET,,}" == "true" ]]; then dotnet --version; fi
-      if [[ "${NEED_DOCKER,,}" == "true" ]]; then
-        docker version --format 'Docker client {{.Client.Version}}, server {{.Server.Version}}'
-        docker buildx version
-        docker compose version
-      fi
-      if [[ "${NEED_AZ,,}" == "true" ]]; then az version --query '"azure-cli"' -o tsv; fi
-      if [[ "${NEED_PWSH,,}" == "true" ]]; then pwsh --version; fi
-      if [[ "${NEED_PSQL,,}" == "true" ]]; then psql --version; fi
+  - bash: bash build/scripts/check-toolchain.sh
     displayName: Check toolchain
     env:
       NEED_DOTNET: ${{ parameters.dotnet }}
