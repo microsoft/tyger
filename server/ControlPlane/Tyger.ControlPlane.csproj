@@ -37,4 +37,8 @@
     <ProjectReference Include="../Common/Tyger.Common.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tyger.ControlPlane.UnitTests" />
+  </ItemGroup>
+
 </Project>

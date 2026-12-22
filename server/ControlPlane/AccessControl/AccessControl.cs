@@ -78,7 +78,7 @@ public static class AccessControl
                 jwtOptions.Authority = accessControlOptions.Value.Authority;
                 jwtOptions.Audience = accessControlOptions.Value.Audience;
                 jwtOptions.Challenge = $"Bearer authority={accessControlOptions.Value.Authority}, audience={accessControlOptions.Value.Audience}";
-                jwtOptions.Events = new JwtBearerEvents { OnForbidden = OnForbidden };
+                jwtOptions.Events = new JwtBearerEvents { OnForbidden = OnForbidden, OnMessageReceived = SigningKeyRefresh.WaitForSigningKey };
                 if (accessControlOptions.Value.UseMiseSidecar)
                 {
                     MiseSidecarClient? miseSidecarClient = null;
@@ -95,7 +95,7 @@ public static class AccessControl
                 jwtOptions.Authority = accessControlOptions.Value.Authority + "/v2.0";
                 jwtOptions.Audience = accessControlOptions.Value.ApiAppId;
                 jwtOptions.Challenge = $"Bearer authority={accessControlOptions.Value.Authority}, audience={accessControlOptions.Value.Audience}";
-                jwtOptions.Events = new JwtBearerEvents { OnForbidden = OnForbidden, };
+                jwtOptions.Events = new JwtBearerEvents { OnForbidden = OnForbidden, OnMessageReceived = SigningKeyRefresh.WaitForSigningKey };
                 if (accessControlOptions.Value.UseMiseSidecar)
                 {
                     MiseSidecarClient? miseSidecarClient = null;
