@@ -26,6 +26,10 @@ Options:
   --tag <tag>                      Tag for runtime images
   --use-git-hash-as-tag            Use the current git hash as tag
   -h, --help                       Brings up this menu
+
+If GOPROXY is set, the Go builds use it as their module proxy. It is passed
+to them as a BuildKit secret, never as a Docker build argument, so a proxy URL
+that carries credentials isn't recorded in the images.
 EOF
 }
 
@@ -144,8 +148,13 @@ function build_and_push_platform() {
 
   echo "Building image ${full_image}..."
 
+  local build_args=(--platform "linux/${platform}")
+  if [[ -n "${GOPROXY:-}" ]]; then
+    build_args+=(--secret "id=goproxy,env=GOPROXY")
+  fi
+
   set +e
-  output=$(docker buildx build --platform "${platform}" -f "${dockerfile_path}" -t "${full_image}" --target "${repo}" --build-arg TYGER_VERSION="${image_tag}" "${build_context}" --provenance false --progress plain 2>&1)
+  output=$(docker buildx build "${build_args[@]}" -f "${dockerfile_path}" -t "${full_image}" --target "${repo}" --build-arg TYGER_VERSION="${image_tag}" "${build_context}" --provenance false --progress plain 2>&1)
   ret=$?
   set -e
   if [[ $ret -ne 0 ]]; then

@@ -1,0 +1,159 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Prepares a Linux agent for one Tyger pipeline job:
+#   1. gives the job its own home, Docker, Kubernetes and Tyger directories
+#      (pair it with templates/job-cleanup.yml at the end of the job)
+#   2. Check the default managed identity returned by instance metadata
+#      against the pool configuration. This check does not enumerate attached
+#      identities or establish their Azure permissions.
+#   3. checks that GOPROXY is set and does not name proxy.golang.org (the
+#      1ES Pipeline Templates set it to their module proxy)
+#   4. installs Go (version from cli/go.mod), optionally .NET (from
+#      server/global.json), and yq (pinned, checked against its SHA-256)
+#   5. fails if any tool the job needs is missing
+#
+# Used by every pipeline in build/, all of which extend the 1ES Pipeline
+# Templates (see templates/1es-pipeline.yml). Assumes the agent image provides
+# bash, git, curl, tar, make, jq and envsubst (gettext-base), plus whichever
+# optional tools the job asks for. Keep large scripts in build/scripts:
+# the PR pipeline expands this template several times in each of 15 slots.
+#
+# The identity check is a guard against configuration mistakes, such as a
+# Tyger identity attached to a pool. Pull request runs use the pull request's
+# own YAML, which can remove the check, so it is not a control against
+# malicious changes. The expected identity comes from the Azure DevOps variable
+# group tyger-pool-identity (TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId), never from this repository.
+
+parameters:
+  # Pass when instance metadata reports no identity at all (HTTP 400,
+  # "Identity not found"). 1ES hosted pools always return their platform
+  # identity, so this stays false for them.
+  - name: poolExpectsNoIdentity
+    type: boolean
+    default: false
+  # Discovery only: report the default identity's tenant and principal IDs, then fail.
+  - name: reportAgentIdentity
+    type: boolean
+    default: false
+  # Tyger's development subscription (deploy/config/microsoft/cloudconfig.yml)
+  # and second test tenant (deploy/config/microsoft/accesscontrol-legacy-org.yml).
+  # The agent's default identity must belong to neither.
+  - name: devSubscriptionId
+    type: string
+    default: "87d8acb3-5176-4651-b457-6ab9cefd8e3d"
+  - name: testTenantId
+    type: string
+    default: "76d3279b-830e-4bea-baf8-12863cdeba4c"
+  # Install the .NET SDK pinned in server/global.json. Only for jobs that
+  # build or test the C# code on the agent; image builds do it inside Docker.
+  - name: dotnet
+    type: boolean
+    default: false
+  # Require Docker with the buildx and compose plugins, and a running daemon.
+  # Needed for image builds, registry sign-in and the proxy integration tests.
+  - name: docker
+    type: boolean
+    default: false
+  # Require the Azure CLI.
+  - name: azureCli
+    type: boolean
+    default: true
+  # Require PowerShell (pwsh). One data-plane integration test runs it.
+  - name: pwsh
+    type: boolean
+    default: false
+  # Require the PostgreSQL client (psql). The cloud-migrations test uses it.
+  - name: psql
+    type: boolean
+    default: false
+  # Require GOPROXY to be set. The 1ES Pipeline Templates set it when the
+  # pipeline enables featureFlags.golang.internalModuleProxy.
+  - name: goProxy
+    type: boolean
+    default: true
+
+steps:
+  # Agent.TempDirectory is emptied after every job. Everything a job signs in
+  # with or downloads (Docker registry credentials, kubeconfig, the Tyger
+  # login cache, the legacy test certificate, which the Makefile saves in
+  # $HOME) lands under it, never in the agent account's real home directory.
+  - bash: |
+      set -euo pipefail
+      job_dir="${AGENT_TEMPDIRECTORY}/tyger-job"
+      rm -rf "${job_dir}"
+      mkdir -p "${job_dir}"
+      chmod 700 "${job_dir}"
+      mkdir -p "${job_dir}/home" "${job_dir}/docker" "${job_dir}/kube" "${job_dir}/tyger"
+      # Host Go commands can print the proxy URL on failure. Use a URL safe to log and supply authentication separately with a job-scoped credential provider. Do not copy the agent account's credential files.
+      echo "##vso[task.setvariable variable=TYGER_JOB_DIR]${job_dir}"
+      echo "##vso[task.setvariable variable=HOME]${job_dir}/home"
+      echo "##vso[task.setvariable variable=DOCKER_CONFIG]${job_dir}/docker"
+      echo "##vso[task.setvariable variable=KUBECONFIG]${job_dir}/kube/config"
+      echo "##vso[task.setvariable variable=TYGER_CACHE_FILE]${job_dir}/tyger/cache.yaml"
+    displayName: Give this job its own home and config directories
+
+  # Check the default managed identity returned by instance metadata against
+  # the pool configuration. This check does not enumerate attached identities
+  # or establish their Azure permissions.
+  # It is a guard against configuration mistakes, not against malicious
+  # changes. It fails on anything unclear. The token stays in memory, is passed
+  # to jq on standard input and is never printed; only report mode prints the
+  # tenant and principal IDs.
+  - bash: bash build/scripts/check-agent-identity.sh
+    displayName: Check the agent's default managed identity against the pool configuration
+    env:
+      EXPECTED_TENANT_ID: $(TygerPoolPlatformTenantId)
+      EXPECTED_PRINCIPAL_ID: $(TygerPoolPlatformPrincipalId)
+      POOL_EXPECTS_NO_IDENTITY: ${{ parameters.poolExpectsNoIdentity }}
+      REPORT_AGENT_IDENTITY: ${{ parameters.reportAgentIdentity }}
+      TYGER_DEV_SUBSCRIPTION_ID: ${{ parameters.devSubscriptionId }}
+      TYGER_TEST_TENANT_ID: ${{ parameters.testTenantId }}
+
+  - ${{ if eq(parameters.goProxy, true) }}:
+      - bash: |
+          set -euo pipefail
+          # Never print the values: they may carry credentials.
+          if [[ -z "${GOPROXY:-}" || "${GOPROXY}" == *proxy.golang.org* ]]; then
+            echo "##vso[task.logissue type=error]GOPROXY isn't set to the internal module proxy."
+            exit 1
+          fi
+          echo "GOPROXY is set and does not name proxy.golang.org."
+        displayName: Check the Go module proxy
+
+  - bash: |
+      set -euo pipefail
+      go_version="$(awk '/^go /{print $2; exit}' cli/go.mod)"
+      if [[ -z "${go_version}" ]]; then
+        echo "##vso[task.logissue type=error]Could not read the Go version from cli/go.mod"
+        exit 1
+      fi
+      echo "Go version from cli/go.mod: ${go_version}"
+      echo "##vso[task.setvariable variable=tygerGoVersion]${go_version}"
+    displayName: Read Go version from cli/go.mod
+
+  - task: GoTool@0
+    displayName: Install Go
+    inputs:
+      version: $(tygerGoVersion)
+
+  - ${{ if eq(parameters.dotnet, true) }}:
+      - task: UseDotNet@2
+        displayName: Install .NET SDK from server/global.json
+        inputs:
+          packageType: sdk
+          useGlobalJson: true
+          workingDirectory: server
+
+  - bash: bash build/scripts/install-yq.sh
+    displayName: Add Go bin directory to PATH and install yq
+
+  - bash: bash build/scripts/check-toolchain.sh
+    displayName: Check toolchain
+    env:
+      NEED_DOTNET: ${{ parameters.dotnet }}
+      NEED_DOCKER: ${{ parameters.docker }}
+      NEED_AZ: ${{ parameters.azureCli }}
+      NEED_PWSH: ${{ parameters.pwsh }}
+      NEED_PSQL: ${{ parameters.psql }}

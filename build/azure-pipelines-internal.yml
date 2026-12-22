@@ -1,0 +1,203 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Tyger: post-merge cloud validation pipeline (Azure Pipelines).
+#
+# For commits on main: builds Tyger's container images, deploys them to the
+# shared CI environments `tygerci` (public) and `tygercipriv` (private
+# network), runs the cloud integration tests, checks from both sides that the
+# private environment can't be reached from outside its network, and restores
+# normal scaling.
+#
+# Related definitions in this directory:
+#   azure-pipelines-pr.yml          the same tests for each pull request, in
+#                                   reusable PR slots
+#   azure-pipelines-pr-cleanup.yml  scheduled removal of environments whose
+#                                   pull requests have closed
+#   azure-pipelines-proof.yml       manual proof that each identity can sign
+#                                   in, that tokens renew, and that the
+#                                   private network holds, against the
+#                                   existing environments (no image push, no
+#                                   deploy)
+#   azure-pipelines-bringup.yml     agent and toolchain check without Azure deployment
+#   templates/, scripts/            shared stages, jobs, steps and helpers
+#
+# Every definition extends the 1ES Pipeline Templates through
+# templates/1es-pipeline.yml. This one uses the Official template: it runs
+# only reviewed code from main.
+#
+# Draft. Provision and protect the resources named below and in
+# templates/shared-ci-resources.yml before running this pipeline.
+#
+# -----------------------------------------------------------------------------
+# What must be configured in Azure DevOps (not expressible in this file)
+# -----------------------------------------------------------------------------
+# Anyone who can change this file can change checks written in it, so the
+# controls below live on the resources themselves. Put them in place BEFORE
+# any pool, connection or environment is authorized for a pipeline.
+#
+# 1. Maintainers: create the main-only pipelines (this one, the proof and the
+#    cleanup pipeline) from main using your organization's required Azure
+#    DevOps setup. Restrict queue and edit permissions and disable queue-time
+#    variable overrides.
+# 2. GitHub connection: authorized for Tyger's pipelines only.
+# 3. Azure service connections: workload identity federation, one managed
+#    identity each. Do not attach a Tyger identity to an agent. Verify
+#    platform identity permissions in the pool configuration. On each
+#    connection:
+#    - pipeline permissions: only the pipelines that use it (never "all")
+#    - Branch control: only refs/heads/main, "verify branch protection" on,
+#      "allow resources with unknown branch protection status" off
+#    - an approval where the connection's rights warrant one
+#    The test-owner, test-contributor, test-operator and legacy connections
+#    are shared with azure-pipelines-proof.yml; build and deploy are not.
+#    None of these connections may be authorized for the pull request
+#    pipeline, which has its own.
+# 4. Reserve these job pools for the main-only pipelines. Restrict pipeline
+#    access, require protected main on the pools, and disable classic pipeline
+#    access. Use separate pools for PR jobs and bring-up.
+# 5. Environments, one per Tyger environment: an Exclusive lock check and
+#    the same Branch control check. The lock is held per stage, so each Tyger
+#    environment's deploy, tests and restore share one stage.
+# 6. Then prove the controls: a manual run of a non-main branch, a pull
+#    request ref and a fork must each be stopped before an agent, connection
+#    or environment is allocated.
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
+# Before the first deployment, manual or automatic, disable every other
+# deployment path to these two shared environments, including the GitHub
+# Actions deployment jobs. The Azure DevOps lock does not cover them.
+# Pull requests are tested in reusable PR slots.
+#
+# Preview the expanded pipeline and verify its jobs, dependencies and resource
+# checks before authorizing it.
+# -----------------------------------------------------------------------------
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+# Manual only. Enable pushes to main after retiring the GitHub Actions
+# deployments.
+trigger: none
+
+# Pull requests run azure-pipelines-pr.yml instead.
+pr: none
+
+parameters:
+  # Keep the Azure CLI signed in during long steps. The pipeline's federated
+  # sign-in assertion expires after about 10 minutes; after that the Azure CLI
+  # can't get tokens for new resources (AADSTS700024). Deploys and the test
+  # suites run far longer. The task labels this option experimental;
+  # azure-pipelines-proof.yml measures whether it works and is needed.
+  - name: keepAzSessionActive
+    displayName: Keep the Azure CLI session active in long steps
+    type: boolean
+    default: true
+
+  - name: runGpuTests
+    displayName: Scale up the GPU pool and run the GPU tests
+    type: boolean
+    default: false
+
+  # The legacy suite is opt-in.
+  - name: runLegacySuite
+    displayName: Run the legacy organization's tests
+    type: boolean
+    default: false
+
+variables:
+  - template: templates/shared-ci-resources.yml
+
+  # Azure service connections
+  # Each a workload-identity-federation Azure Resource Manager connection into
+  # its own managed identity, scoped as described.
+  # AcrPush on the development registry.
+  - name: buildServiceConnection
+    value: tyger-ci-build
+  # Scope this identity to installing and scaling the two shared environments.
+  - name: deployServiceConnection
+    value: tyger-ci-deploy
+
+  # Tests that need operator rights rather than a Tyger role: TestServerLogs
+  # reads the server's Kubernetes logs; TestCloudMigrations creates a database
+  # and runs migrations. The role-based jobs skip them (go test -skip); the
+  # operator job runs only them. Keep this in sync with the integration
+  # test harness's cloud operator selection.
+  - name: operatorTests
+    value: "TestServerLogs|TestCloudMigrations"
+
+extends:
+  template: templates/1es-pipeline.yml
+  parameters:
+    official: true
+    analysisPool: ${{ variables.analysisPool }}
+    stages:
+      # Build: one unique image tag per attempt; push every image; record
+      # digests. Fails fast on other branches; the resources' Branch control
+      # checks are the actual control. Later stages need this one.
+      - template: /build/templates/build-stage.yml@self
+        parameters:
+          pool:
+            name: ${{ variables.linuxPool }}
+            image: ${{ variables.linuxPoolImage }}
+            os: linux
+          buildServiceConnection: ${{ variables.buildServiceConnection }}
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+
+      # tygerci: deploy, test as each identity, restore normal scaling. One
+      # stage, so the environment's exclusive lock covers all of it.
+      - stage: TygerCI
+        displayName: Deploy and test tygerci
+        dependsOn: Build
+        # Queue waiting runs in order instead of cancelling older ones.
+        lockBehavior: sequential
+        jobs:
+          - template: /build/templates/public-environment-jobs.yml@self
+            parameters:
+              environmentName: tygerci
+              adoEnvironment: ${{ variables.tygerciAdoEnvironment }}
+              pool:
+                name: ${{ variables.linuxPool }}
+                image: ${{ variables.linuxPoolImage }}
+                os: linux
+              deployServiceConnection: ${{ variables.deployServiceConnection }}
+              testOwnerServiceConnection: ${{ variables.testOwnerServiceConnection }}
+              testContributorServiceConnection: ${{ variables.testContributorServiceConnection }}
+              testOperatorServiceConnection: ${{ variables.testOperatorServiceConnection }}
+              testLegacyServiceConnection: ${{ variables.testLegacyServiceConnection }}
+              runLegacySuite: ${{ parameters.runLegacySuite }}
+              runGpuTests: ${{ parameters.runGpuTests }}
+              operatorTests: ${{ variables.operatorTests }}
+              keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+              freshTokenResource: ${{ variables.freshTokenResource }}
+
+      # tygercipriv: deploy from inside the private network, then check it
+      # from both sides.
+      - stage: TygerCIPriv
+        displayName: Deploy and test tygercipriv (private network)
+        dependsOn: Build
+        lockBehavior: sequential
+        jobs:
+          - template: /build/templates/private-environment-jobs.yml@self
+            parameters:
+              environmentName: tygercipriv
+              adoEnvironment: ${{ variables.tygerciprivAdoEnvironment }}
+              privatePool:
+                name: ${{ variables.privatePool }}
+                image: ${{ variables.privatePoolImage }}
+                os: linux
+              probePool:
+                name: ${{ variables.probePool }}
+                image: ${{ variables.probePoolImage }}
+                os: linux
+              deployServiceConnection: ${{ variables.deployServiceConnection }}
+              testOwnerServiceConnection: ${{ variables.testOwnerServiceConnection }}
+              keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+              freshTokenResource: ${{ variables.freshTokenResource }}
+              publicStorageControlUrl: ${{ variables.publicStorageControlUrl }}

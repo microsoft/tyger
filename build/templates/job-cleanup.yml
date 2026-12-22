@@ -1,0 +1,29 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Last step of every job that used templates/setup-toolchain.yml: deletes what
+# the job signed in with or downloaded (Docker registry credentials,
+# kubeconfig, the Tyger login cache, the legacy test certificate), even if an
+# earlier step failed or the job was cancelled. Azure DevOps also empties
+# Agent.TempDirectory after the job; this step doesn't rely on that.
+
+steps:
+  - bash: |
+      set -euo pipefail
+      if [[ -z "${TYGER_JOB_DIR:-}" || ! -d "${TYGER_JOB_DIR}" ]]; then
+        echo "Nothing to clean up."
+        exit 0
+      fi
+      if [[ "${TYGER_JOB_DIR}" != "${AGENT_TEMPDIRECTORY}/"* ]]; then
+        echo "##vso[task.logissue type=error]Unexpected job directory; not deleting it."
+        exit 1
+      fi
+      # Go makes its module cache read-only; allow deleting it.
+      chmod -R u+w "${TYGER_JOB_DIR}" 2>/dev/null || true
+      # Keep the empty home directory: later agent steps in this job still
+      # run with HOME pointing at it.
+      find "${TYGER_JOB_DIR}" -mindepth 1 -maxdepth 1 ! -name home -exec rm -rf {} +
+      find "${TYGER_JOB_DIR}/home" -mindepth 1 -delete
+      echo "Removed files from this job's temporary directories."
+    displayName: Remove this job's credentials and caches
+    condition: always()

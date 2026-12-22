@@ -28,7 +28,9 @@ import (
 func TestCloudMigrations(t *testing.T) {
 	t.Parallel()
 	skipIfOnlyFastTests(t)
-	skipIfUsingUnixSocket(t)
+	if !*cloudOperatorFlag {
+		skipIfUsingUnixSocket(t)
+	}
 
 	environmentConfig := runCommandSucceeds(t, "../../scripts/get-config.sh")
 	tempDir := t.TempDir()

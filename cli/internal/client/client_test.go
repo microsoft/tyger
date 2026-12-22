@@ -178,6 +178,9 @@ func TestGetProxyFuncAutomatic(t *testing.T) {
 		t.Run(tC, func(t *testing.T) {
 			t.Setenv("HTTPS_PROXY", "http://123.456.789.012:8080")
 			t.Setenv("HTTP_PROXY", "http://123.456.789.012:8888")
+			// Clear any proxy exclusions inherited from the build agent.
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
 
 			targetUrl, err := url.Parse("https://example.com")
 			require.NoError(t, err)

@@ -30,6 +30,7 @@ import (
 var (
 	runOnlyFastTestsFlag = flag.Bool("fast", false, "only run \"fast\" tests")
 	assertRoleFlag       = flag.String("assert-role", "", "assert that the user has this role before running the test")
+	cloudOperatorFlag    = flag.Bool("cloud-operator", false, "run only Azure operator tests without a Tyger login")
 )
 
 type CmdBuilder struct {

@@ -1,0 +1,73 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Wraps every Azure Pipelines definition in build/ in the 1ES Pipeline
+# Templates, which add Microsoft's required compliance scans and policies.
+#
+#   official: true   for pipelines that run reviewed code from main
+#                    (internal, proof, PR-environment cleanup)
+#   official: false  for pipelines that build unreviewed or unmerged code
+#                    (pull request validation, bring-up)
+#
+# Constraints the templates impose on the stages passed in:
+# - Publish artifacts with job-level `templateContext.outputs`, never with
+#   `publish` steps or publishing tasks.
+# - Every pool names its `image` and `os`. The default pool below runs the
+#   injected source analysis, which needs Windows; jobs choose Linux pools.
+# - Go modules come from the internal module proxy (featureFlags.golang):
+#   steps get GOPROXY, and Docker builds get GOPROXY_DOCKER_DEFAULT_NETWORK.
+# - Jobs run under the templates' default network isolation policy, which
+#   blocks public package feeds. Set networkIsolationPolicy only if a job
+#   needs an endpoint that policy blocks, and record why.
+
+parameters:
+  - name: official
+    type: boolean
+  - name: stages
+    type: stageList
+    default: []
+  # True for pipelines that GitHub pull requests trigger.
+  - name: gitHubPullRequests
+    type: boolean
+    default: false
+  # Empty keeps the templates' default policy.
+  - name: networkIsolationPolicy
+    type: string
+    default: ""
+  # Windows pool for the templates' injected source analysis.
+  - name: analysisPool
+    type: string
+    default: "TODO-windows-analysis-pool"
+
+# Maintainers only: this wrapper references Microsoft's internal Azure Pipelines templates for compliance checks. Contributors do not need access to run the local checks.
+resources:
+  repositories:
+    - repository: templates
+      type: git
+      name: 1ESPipelineTemplates/1ESPipelineTemplates
+      ref: refs/tags/release
+
+extends:
+  ${{ if eq(parameters.official, true) }}:
+    template: v1/1ES.Official.PipelineTemplate.yml@templates
+  ${{ else }}:
+    template: v1/1ES.Unofficial.PipelineTemplate.yml@templates
+  parameters:
+    featureFlags:
+      ${{ if eq(parameters.official, true) }}:
+        branchValidation: enforceInAllJobs
+      golang:
+        internalModuleProxy:
+          enabled: true
+          credentialProviderVersion: "1.0.105"
+    pool:
+      name: ${{ parameters.analysisPool }}
+      image: windows-2022
+      os: windows
+    ${{ if or(eq(parameters.gitHubPullRequests, true), ne(parameters.networkIsolationPolicy, '')) }}:
+      settings:
+        ${{ if eq(parameters.gitHubPullRequests, true) }}:
+          skipBuildTagsForGitHubPullRequests: true
+        ${{ if ne(parameters.networkIsolationPolicy, '') }}:
+          networkIsolationPolicy: ${{ parameters.networkIsolationPolicy }}
+    stages: ${{ parameters.stages }}

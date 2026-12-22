@@ -1,0 +1,271 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Jobs that deploy and test one public-network Tyger environment, then restore
+# its normal scaling. Put them in a stage that depends on the Build stage and
+# holds the environment's Azure DevOps lock (see the pipelines' headers).
+#
+#   DeployPublic     installs the Build stage's images (deploy-environment-job)
+#   TestOwner        integration tests as Tyger owner (GPU tests opt-in)
+#   TestContributor  integration tests as Tyger contributor (fast)
+#   TestOperator     the operator tests only, as an identity with no Tyger role
+#   TestLegacy       the legacy organization's tests (fast; optional)
+#   RestoreScale     restores the configuration's node-pool minimums
+
+parameters:
+  # The Tyger environment, such as tygerci or tyger-gpr38.
+  - name: environmentName
+    type: string
+  - name: adoEnvironment
+    type: string
+  # A 1ES pool object: name, image and os.
+  - name: pool
+    type: object
+  - name: deployServiceConnection
+    type: string
+  - name: testOwnerServiceConnection
+    type: string
+  - name: testContributorServiceConnection
+    type: string
+  - name: testOperatorServiceConnection
+    type: string
+  - name: testLegacyServiceConnection
+    type: string
+  - name: runLegacySuite
+    type: boolean
+    default: false
+  - name: runGpuTests
+    type: boolean
+    default: false
+  # Tests that need operator rights rather than a Tyger role, as a go test
+  # regular expression. The role-based jobs skip them; TestOperator runs only
+  # them.
+  - name: operatorTests
+    type: string
+  - name: keepAzSessionActive
+    type: boolean
+    default: true
+  # Create the environment if it doesn't exist (pull request environments).
+  - name: allowCreate
+    type: boolean
+    default: false
+  - name: freshTokenResource
+    type: string
+
+jobs:
+  - template: /build/templates/deploy-environment-job.yml@self
+    parameters:
+      jobName: DeployPublic
+      displayName: Deploy ${{ parameters.environmentName }}
+      adoEnvironment: ${{ parameters.adoEnvironment }}
+      pool: ${{ parameters.pool }}
+      serviceConnection: ${{ parameters.deployServiceConnection }}
+      keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+      allowCreate: ${{ parameters.allowCreate }}
+      freshTokenResource: ${{ parameters.freshTokenResource }}
+      jobVariables:
+        TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+        TYGER_MIN_CPU_NODE_COUNT: "1"
+        TYGER_MIN_GPU_NODE_COUNT: ${{ iif(parameters.runGpuTests, '1', '0') }}
+        DO_NOT_BUILD_IMAGES: "true"
+        EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+
+  - job: TestOwner
+    displayName: ${{ parameters.environmentName }} - tests as owner (GPU tests enabled = ${{ parameters.runGpuTests }})
+    dependsOn: DeployPublic
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 120
+    variables:
+      TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+      DO_NOT_BUILD_IMAGES: "true"
+      EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+      - template: /build/templates/setup-toolchain.yml@self
+        parameters:
+          docker: true  # the proxy tests use docker compose
+          pwsh: true
+      - task: AzureCLI@2
+        displayName: Sign in as owner; integration tests
+        inputs:
+          azureSubscription: ${{ parameters.testOwnerServiceConnection }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          inlineScript: |
+            set -euo pipefail
+            source build/scripts/ci-helpers.sh
+            ci_tyger_sign_in lamna '["owner"]'
+            skip_tests="${OPERATOR_TESTS}"
+            if [[ "${RUN_GPU_TESTS,,}" == false ]]; then
+              ci_warning "GPU coverage disabled: skipping TestGpuResourceRequirement and TestTargetGpuNodePool."
+              skip_tests+='|^(TestGpuResourceRequirement|TestTargetGpuNodePool)\z'
+            fi
+            make -s integration-test-no-up \
+              INTEGRATION_TEST_FLAGS="-assert-role owner -skip '${skip_tests}'"
+        env:
+          OPERATOR_TESTS: ${{ parameters.operatorTests }}
+          RUN_GPU_TESTS: ${{ parameters.runGpuTests }}
+      - template: /build/templates/job-cleanup.yml@self
+
+  - job: TestContributor
+    displayName: ${{ parameters.environmentName }} - tests as contributor (fast, minus operator tests)
+    dependsOn: DeployPublic
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 60
+    variables:
+      TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+      DO_NOT_BUILD_IMAGES: "true"
+      EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+      - template: /build/templates/setup-toolchain.yml@self
+        parameters:
+          pwsh: true
+      - task: AzureCLI@2
+        displayName: Sign in as contributor; integration tests
+        inputs:
+          azureSubscription: ${{ parameters.testContributorServiceConnection }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          inlineScript: |
+            set -euo pipefail
+            source build/scripts/ci-helpers.sh
+            ci_tyger_sign_in lamna '["contributor"]'
+            make -s integration-test-no-up \
+              INTEGRATION_TEST_FLAGS="-fast -assert-role contributor -skip '${OPERATOR_TESTS}'"
+        env:
+          OPERATOR_TESTS: ${{ parameters.operatorTests }}
+      - template: /build/templates/job-cleanup.yml@self
+
+  - job: TestOperator
+    displayName: ${{ parameters.environmentName }} - operator tests (server logs, cloud migrations)
+    dependsOn: DeployPublic
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 60
+    variables:
+      TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+      DO_NOT_BUILD_IMAGES: "true"
+      EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+      - template: /build/templates/setup-toolchain.yml@self
+        parameters:
+          psql: true
+      - task: AzureCLI@2
+        displayName: Verify Tyger refuses operator login; run Azure operator tests
+        inputs:
+          azureSubscription: ${{ parameters.testOperatorServiceConnection }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          inlineScript: |
+            set -euo pipefail
+            source build/scripts/ci-helpers.sh
+            ci_run_operator_tests "^(${OPERATOR_TESTS})$"
+        env:
+          OPERATOR_TESTS: ${{ parameters.operatorTests }}
+      - template: /build/templates/job-cleanup.yml@self
+
+  - ${{ if eq(parameters.runLegacySuite, true) }}:
+      - job: TestLegacy
+        displayName: ${{ parameters.environmentName }} - legacy organization tests (fast, minus operator tests)
+        dependsOn: DeployPublic
+        pool: ${{ parameters.pool }}
+        timeoutInMinutes: 60
+        variables:
+          TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+          DO_NOT_BUILD_IMAGES: "true"
+          EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: false
+          - template: /build/templates/setup-toolchain.yml@self
+            parameters:
+              pwsh: true
+          - task: AzureCLI@2
+            displayName: Sign in with the legacy certificate; integration tests
+            inputs:
+              azureSubscription: ${{ parameters.testLegacyServiceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+              inlineScript: |
+                set -euo pipefail
+                source build/scripts/ci-helpers.sh
+
+                # The Makefile downloads the certificate from the
+                # development Key Vault with --subscription set to the
+                # environment's subscription. Check this connection is in
+                # that subscription's tenant before trying.
+                cfg="${TYGER_JOB_DIR}/environment.yml"
+                ci_render_config "${cfg}"
+                want_tenant="$(yq -r '.cloud.tenantId' "${cfg}")"
+                if [[ "$(az account show --query tenantId -o tsv)" != "${want_tenant}" ]]; then
+                  ci_error "The legacy connection isn't in the tenant of the vault's subscription."
+                  exit 1
+                fi
+                if [[ "$(scripts/get-config.sh --dev -e .subscriptionId)" != "$(yq -r '.cloud.subscriptionId' "${cfg}")" ]]; then
+                  ci_error "The development Key Vault's subscription differs from the environment's."
+                  exit 1
+                fi
+
+                # The certificate is saved in this job's own HOME and
+                # removed by the cleanup step.
+                ci_tyger_sign_in legacy any
+                make -s integration-test-no-up \
+                  INTEGRATION_TEST_FLAGS="-fast -skip '${OPERATOR_TESTS}'"
+            env:
+              OPERATOR_TESTS: ${{ parameters.operatorTests }}
+          - template: /build/templates/job-cleanup.yml@self
+
+  # Restore normal scaling: the deploy raised the node-pool minimums for the
+  # tests. Restore runs only after deploy preflight passes. The environment
+  # lock and the single-writer rule still apply.
+  - job: RestoreScale
+    displayName: ${{ parameters.environmentName }} - restore normal scaling, then check node-pool minimums
+    dependsOn:
+      - DeployPublic
+      - TestOwner
+      - TestContributor
+      - TestOperator
+      - ${{ if eq(parameters.runLegacySuite, true) }}:
+          - TestLegacy
+    condition: and(always(), eq(dependencies.DeployPublic.outputs['DeployPublic.Preflight.ready'], 'true'))
+    pool: ${{ parameters.pool }}
+    timeoutInMinutes: 60
+    variables:
+      TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+      DO_NOT_BUILD_IMAGES: "true"
+      EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+    steps:
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: false
+      - template: /build/templates/setup-toolchain.yml@self
+      - task: AzureCLI@2
+        displayName: tyger cloud install with the configuration's own minimums
+        inputs:
+          azureSubscription: ${{ parameters.deployServiceConnection }}
+          scriptType: bash
+          scriptLocation: inlineScript
+          keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+          inlineScript: |
+            set -euo pipefail
+            source build/scripts/ci-helpers.sh
+            unset TYGER_MIN_NODE_COUNT TYGER_MIN_CPU_NODE_COUNT TYGER_MIN_GPU_NODE_COUNT
+
+            make -s install-cli
+            cfg="${TYGER_JOB_DIR}/environment.yml"
+            ci_render_config "${cfg}"
+            tyger cloud install -f "${cfg}"
+            ci_check_node_pool_minimums "${cfg}"
+      - template: /build/templates/job-cleanup.yml@self

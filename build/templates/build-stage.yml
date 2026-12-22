@@ -1,0 +1,189 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The Build stage: one unique image tag per attempt; build and push every
+# image to the development registry; record their digests as a pipeline
+# artifact. For pull request runs it also chooses the pull request's
+# environment slot (job Plan, step Slot, output prSlot).
+#
+# Later stages read the tag as
+#   stageDependencies.Build.BuildImages.outputs['SetTag.baseTag'],
+# so the stage must keep the name Build.
+
+parameters:
+  # A 1ES pool object: name, image and os.
+  - name: pool
+    type: object
+  - name: buildServiceConnection
+    type: string
+  - name: keepAzSessionActive
+    type: boolean
+    default: true
+  # Stage condition. Fails fast on runs this pipeline shouldn't make; the
+  # resources' own checks are the actual control.
+  - name: condition
+    type: string
+  # Pull request environment slots this pipeline has stages for. Empty for
+  # pipelines that don't validate pull requests.
+  - name: pullRequestSlots
+    type: object
+    default: []
+
+stages:
+  - stage: Build
+    displayName: Build and push images
+    condition: ${{ parameters.condition }}
+    jobs:
+      - ${{ if ne(length(parameters.pullRequestSlots), 0) }}:
+          - job: Plan
+            displayName: Choose the pull request environment slot
+            pool: ${{ parameters.pool }}
+            timeoutInMinutes: 10
+            steps:
+              - checkout: self
+                fetchDepth: 1
+                persistCredentials: false
+              - bash: |
+                  set -euo pipefail
+                  source build/scripts/ci-helpers.sh
+                  number="$(ci_pull_request_number)"
+                  slot="$(ci_pr_environment_slot "${number}")"
+                  if [[ " ${SLOTS//,/ } " != *" ${slot} "* ]]; then
+                    ci_error "Slot ${slot} has no stage in this pipeline."
+                    exit 1
+                  fi
+                  echo "Pull request ${number} uses environment slot ${slot}" \
+                    "(tyger-gpr${slot} and tyger-gpr${slot}priv)."
+                  echo "##vso[task.setvariable variable=prSlot;isOutput=true]${slot}"
+                name: Slot
+                displayName: Choose the slot
+                env:
+                  SLOTS: ${{ join(',', parameters.pullRequestSlots) }}
+
+      - job: BuildImages
+        displayName: Build and push images
+        pool: ${{ parameters.pool }}
+        timeoutInMinutes: 90
+        variables:
+          # Used only to choose the development registry from the config.
+          TYGER_ENVIRONMENT_NAME: tygerci
+        # One artifact per attempt: a retried job can't collide with an
+        # earlier attempt's artifact.
+        templateContext:
+          outputs:
+            - output: pipelineArtifact
+              displayName: Publish image list and digests
+              targetPath: $(Build.ArtifactStagingDirectory)/images
+              artifactName: images-attempt$(System.JobAttempt)
+        steps:
+          - checkout: self
+            fetchDepth: 0
+            persistCredentials: false
+
+          - template: /build/templates/setup-toolchain.yml@self
+            parameters:
+              docker: true
+
+          - bash: |
+              set -euo pipefail
+              short_sha="$(git rev-parse --short=7 HEAD)"
+              pr_part=""
+              if [[ "${BUILD_REASON}" == "PullRequest" ]]; then
+                source build/scripts/ci-helpers.sh
+                pr_part="-pr$(ci_pull_request_number)"
+              fi
+              # Unique per run and per attempt: a retried build job never
+              # reuses (or overwrites) an earlier attempt's images.
+              base_tag="$(date -u +%Y-%m-%d-%H-%M)-ado${BUILD_BUILDID}-a${SYSTEM_JOBATTEMPT}${pr_part}-${short_sha}"
+              echo "Commit: $(git rev-parse HEAD)"
+              echo "Base image tag: ${base_tag}"
+              echo "##vso[task.setvariable variable=baseTag;isOutput=true]${base_tag}"
+              echo "##vso[task.setvariable variable=commit;isOutput=true]$(git rev-parse HEAD)"
+              # Pull request runs from GitHub can't add build tags.
+              if [[ "${BUILD_REASON}" != "PullRequest" ]]; then
+                echo "##vso[build.addbuildtag]images-${base_tag}"
+              fi
+            name: SetTag
+            displayName: Choose the image tag
+
+          - task: AzureCLI@2
+            displayName: Build and push images (make docker-build)
+            inputs:
+              azureSubscription: ${{ parameters.buildServiceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+              inlineScript: |
+                set -euo pipefail
+                source build/scripts/ci-helpers.sh
+
+                # Docker builds reach the internal Go module proxy through
+                # this address. scripts/build-images.sh passes GOPROXY to them
+                # as a BuildKit secret, so it isn't recorded in the images.
+                if [[ -z "${GOPROXY_DOCKER_DEFAULT_NETWORK:-}" ]]; then
+                  ci_error "GOPROXY_DOCKER_DEFAULT_NETWORK isn't set; can't build images."
+                  exit 1
+                fi
+                export GOPROXY="${GOPROXY_DOCKER_DEFAULT_NETWORK}"
+
+                make -s login-acr
+
+                # make docker-build pushes with --push-force. Refuse to run
+                # unless every tag is confirmed absent: an image that exists,
+                # or any error other than "not found", stops the build.
+                refs="$(make -s docker-build DOCKER_BUILD_ONLY_LIST_ARTIFACTS=true DOCKER_BUILD_PUSH_FLAGS=)"
+                if [[ -z "${refs}" ]]; then
+                  ci_error "No image references listed."
+                  exit 1
+                fi
+                for ref in ${refs}; do
+                  if err="$(docker manifest inspect "${ref}" 2>&1 >/dev/null)"; then
+                    ci_error "Image already exists: ${ref}"
+                    exit 1
+                  fi
+                  if [[ "${err}" != *"no such manifest"* && "${err}" != *"manifest unknown"* ]]; then
+                    ci_error "Could not confirm that ${ref} is absent; stopping before push."
+                    exit 1
+                  fi
+                done
+
+                make -s -j 4 docker-build
+            env:
+              EXPLICIT_IMAGE_TAG: $(SetTag.baseTag)
+
+          - task: AzureCLI@2
+            displayName: Record image digests
+            inputs:
+              azureSubscription: ${{ parameters.buildServiceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                source build/scripts/ci-helpers.sh
+                make -s login-acr
+                out_dir="$(Build.ArtifactStagingDirectory)/images"
+                mkdir -p "${out_dir}"
+
+                # Every pushed image must resolve in the registry; this is also
+                # the check that every push finished.
+                refs="$(make -s docker-build DOCKER_BUILD_ONLY_LIST_ARTIFACTS=true DOCKER_BUILD_PUSH_FLAGS=)"
+                images='[]'
+                for ref in ${refs}; do
+                  digest="$(docker buildx imagetools inspect "${ref}" --format '{{json .Manifest}}' | jq -r '.digest')"
+                  if [[ -z "${digest}" || "${digest}" == "null" ]]; then
+                    ci_error "No digest for ${ref}"
+                    exit 1
+                  fi
+                  images="$(jq -c --arg ref "${ref}" --arg digest "${digest}" '. + [{ref: $ref, digest: $digest}]' <<<"${images}")"
+                done
+                if [[ "$(jq 'length' <<<"${images}")" == "0" ]]; then
+                  ci_error "No images recorded."
+                  exit 1
+                fi
+                jq -n --arg commit "$(SetTag.commit)" --arg baseTag "$(SetTag.baseTag)" --argjson images "${images}" \
+                  '{commit: $commit, baseTag: $baseTag, images: $images}' > "${out_dir}/images.json"
+                jq . "${out_dir}/images.json"
+            env:
+              EXPLICIT_IMAGE_TAG: $(SetTag.baseTag)
+
+          - template: /build/templates/job-cleanup.yml@self

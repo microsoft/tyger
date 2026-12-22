@@ -1,0 +1,71 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Jobs that deploy one private-network Tyger environment from inside its
+# network, then check it from both sides (templates/private-network-check.yml).
+# Put them in a stage that depends on the Build stage and holds the
+# environment's Azure DevOps lock. The deploy keeps the configuration's own
+# node-pool minimums, so there is no scale to restore.
+#
+#   DeployPrivate   installs the Build stage's images
+#   InsideNetwork   owner sign-in, basic test, API and signed blob GET
+#   OutsideNetwork  the same signed GET and the API, refused from outside
+
+parameters:
+  # The Tyger environment, such as tygercipriv or tyger-gpr38priv.
+  - name: environmentName
+    type: string
+  - name: adoEnvironment
+    type: string
+  # 1ES pool objects: name, image and os.
+  - name: privatePool
+    type: object
+  - name: probePool
+    type: object
+  - name: deployServiceConnection
+    type: string
+  - name: testOwnerServiceConnection
+    type: string
+  - name: keepAzSessionActive
+    type: boolean
+    default: true
+  - name: allowCreate
+    type: boolean
+    default: false
+  - name: freshTokenResource
+    type: string
+  - name: publicStorageControlUrl
+    type: string
+
+jobs:
+  - template: /build/templates/deploy-environment-job.yml@self
+    parameters:
+      jobName: DeployPrivate
+      displayName: Deploy ${{ parameters.environmentName }}
+      adoEnvironment: ${{ parameters.adoEnvironment }}
+      pool: ${{ parameters.privatePool }}
+      serviceConnection: ${{ parameters.deployServiceConnection }}
+      keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+      allowCreate: ${{ parameters.allowCreate }}
+      freshTokenResource: ${{ parameters.freshTokenResource }}
+      jobVariables:
+        TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+        TYGER_USE_PRIVATE_LINK: "true"
+        DO_NOT_BUILD_IMAGES: "true"
+        EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]
+
+  - template: /build/templates/private-network-check.yml@self
+    parameters:
+      privatePool: ${{ parameters.privatePool }}
+      probePool: ${{ parameters.probePool }}
+      ownerServiceConnection: ${{ parameters.testOwnerServiceConnection }}
+      keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+      dependsOn:
+        - DeployPrivate
+      runBasicTest: true
+      publicStorageControlUrl: ${{ parameters.publicStorageControlUrl }}
+      jobVariables:
+        TYGER_ENVIRONMENT_NAME: ${{ parameters.environmentName }}
+        TYGER_USE_PRIVATE_LINK: "true"
+        DO_NOT_BUILD_IMAGES: "true"
+        EXPLICIT_IMAGE_TAG: $[ format('{0}-amd64', stageDependencies.Build.BuildImages.outputs['SetTag.baseTag']) ]

@@ -8,7 +8,16 @@ ENV PATH=${PATH}:/usr/local/go/bin
 WORKDIR /go/src/app
 COPY ./go.mod ./go.sum ./
 ARG TYGER_VERSION="a"
-RUN --mount=type=cache,target=/root/.cache/go-build go mod download
+# An optional Go module proxy comes from the BuildKit secret "goproxy", so its
+# URL (which may carry credentials) isn't recorded in the image.
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=secret,id=goproxy \
+    if [ -s /run/secrets/goproxy ]; then \
+        GOPROXY="$(cat /run/secrets/goproxy)" || exit 1; \
+        export GOPROXY; \
+        go mod download >/dev/null 2>&1 || { echo 'Go module download failed with the configured proxy.' >&2; exit 1; }; \
+    else \
+        go mod download; \
+    fi
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=${BUILDOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w -X main.version=${TYGER_VERSION}" -v -o /go/bin/dist/${BUILDOS}/${TARGETARCH}/ ./cmd/buffer-sidecar ./cmd/tyger ./cmd/buffer-copier ./cmd/worker-waiter

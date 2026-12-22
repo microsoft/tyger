@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,14 +46,31 @@ const (
 	AzCliImage = "mcr.microsoft.com/azure-cli:2.94.0"
 )
 
-func init() {
+func TestMain(m *testing.M) {
+	flag.Parse()
+	log.Logger = log.Logger.Level(zerolog.ErrorLevel)
+	if *cloudOperatorFlag {
+		// Only these tests use Azure credentials without a Tyger session.
+		switch flag.Lookup("test.run").Value.String() {
+		case "^TestServerLogs$", "^(TestServerLogs|TestCloudMigrations)$":
+		default:
+			log.Fatal().Msg("-cloud-operator requires an exact operator test selection")
+		}
+		if *runOnlyFastTestsFlag || *assertRoleFlag != "" {
+			log.Fatal().Msg("-cloud-operator cannot be combined with -fast or -assert-role")
+		}
+	} else {
+		prepareTygerSession()
+	}
+	os.Exit(m.Run())
+}
+
+func prepareTygerSession() {
 	stdout, stderr, err := runTyger("login", "status")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, stderr, stdout)
 		log.Fatal().Err(err).Send()
 	}
-
-	log.Logger = log.Logger.Level(zerolog.ErrorLevel)
 
 	if c, _ := controlplane.GetClientFromCache(); c.ControlPlaneUrl.Scheme == "http+unix" {
 		for _, image := range []string{BasicImage, GpuImage, AzCliImage} {
@@ -2760,7 +2778,7 @@ func TestServerLogs(t *testing.T) {
 	t.Parallel()
 
 	dockerParam := ""
-	if isUsingUnixSocketDirectlyOrIndirectly() {
+	if !*cloudOperatorFlag && isUsingUnixSocketDirectlyOrIndirectly() {
 		dockerParam = "--docker"
 	}
 

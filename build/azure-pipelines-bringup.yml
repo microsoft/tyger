@@ -1,0 +1,182 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Tyger: bring-up pipeline without Azure deployment (Azure Pipelines).
+#
+# Checks, before any Azure credential exists, the pieces the cloud pipelines
+# depend on:
+#   - Azure DevOps can check out this repository
+#   - dependencies restore and the container images build locally under the
+#     configured network policy (never pushed)
+#   - Check the default managed identity returned by instance metadata
+#     against the pool configuration. This check does not enumerate attached
+#     identities or establish their Azure permissions.
+#   - the agent has every tool the cloud pipelines need (Docker with buildx
+#     and compose, the Azure CLI, PowerShell, psql, Go, .NET, yq)
+#   - Tyger builds, unit-tests and renders its configuration on that image
+#
+# Build and test locally without an Azure deployment connection or registry push. Checkout and package restore may use job-scoped credentials.
+# Run it only on a pool that is NOT authorized for the credentialed
+# pipelines. Choose the pools when you queue a manual run (no YAML edit is
+# needed): bringUpPool and bringUpPoolImage for an unprivileged Linux pool (to
+# check the image of the pools the cloud pipelines use, use an unprivileged
+# pool built from that image), and analysisPool for the Windows pool that runs
+# the templates' injected source analysis. The run stops before any job if a
+# value still starts with "TODO-".
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
+# It builds code from any branch, so it extends the 1ES Unofficial template
+# (templates/1es-pipeline.yml).
+
+name: bringup-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Manual runs only.
+trigger: none
+pr: none
+
+parameters:
+  - name: bringUpPool
+    displayName: Unprivileged Linux pool for the bring-up job
+    type: string
+    default: "TODO-unprivileged-linux-pool"
+  - name: bringUpPoolImage
+    displayName: Image of that pool
+    type: string
+    default: ubuntu-24.04
+  - name: analysisPool
+    displayName: Windows pool for the injected source analysis
+    type: string
+    default: "TODO-windows-analysis-pool"
+  # One-time discovery of the pool's platform identity (see the header).
+  - name: reportAgentIdentity
+    displayName: Report the agent's default identity, then fail the run
+    type: boolean
+    default: false
+
+variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
+
+extends:
+  template: templates/1es-pipeline.yml
+  parameters:
+    official: false
+    analysisPool: ${{ parameters.analysisPool }}
+    stages:
+      # Stops the run while it compiles, before any job is queued, if a pool
+      # parameter is still a placeholder.
+      - ${{ if or(startsWith(parameters.bringUpPool, 'TODO-'), startsWith(parameters.bringUpPoolImage, 'TODO-'), startsWith(parameters.analysisPool, 'TODO-')) }}:
+          - template: /build/templates/require-run-parameters.yml@self
+            parameters:
+              problem: "Set the bringUpPool, bringUpPoolImage and analysisPool run parameters when you queue this pipeline; at least one still starts with TODO-."
+      - stage: BringUp
+        displayName: Bring-up checks (no Azure deployment)
+        jobs:
+            - job: BuildAndUnitTest
+              displayName: Build and unit-test (no Azure deployment)
+              pool:
+                name: ${{ parameters.bringUpPool }}
+                image: ${{ parameters.bringUpPoolImage }}
+                os: linux
+              timeoutInMinutes: 90
+              variables:
+                # Only used to render configuration text; nothing here contacts Azure.
+                TYGER_ENVIRONMENT_NAME: tygerci
+              steps:
+                # Repeats the compile-time check, in case the run was queued
+                # some other way.
+                - bash: |
+                    set -euo pipefail
+                    failed=false
+                    for pair in "bringUpPool=${BRING_UP_POOL}" "bringUpPoolImage=${BRING_UP_POOL_IMAGE}" "analysisPool=${ANALYSIS_POOL}"; do
+                      if [[ "${pair#*=}" == TODO-* ]]; then
+                        echo "##vso[task.logissue type=error]Run parameter ${pair%%=*} is still a placeholder. Set it when you queue this pipeline."
+                        failed=true
+                      fi
+                    done
+                    [[ "${failed}" == "false" ]]
+                  displayName: Check the run parameters
+                  env:
+                    BRING_UP_POOL: ${{ parameters.bringUpPool }}
+                    BRING_UP_POOL_IMAGE: ${{ parameters.bringUpPoolImage }}
+                    ANALYSIS_POOL: ${{ parameters.analysisPool }}
+
+                - checkout: self
+                  fetchDepth: 0
+                  # The job never needs to push or call the Azure DevOps API.
+                  persistCredentials: false
+
+                - bash: |
+                    set -euo pipefail
+                    printf 'Repository: %s (provider: %s)\n' "$BUILD_REPOSITORY_NAME" "$BUILD_REPOSITORY_PROVIDER"
+                    printf 'Branch: %s\n' "$BUILD_SOURCEBRANCH"
+                    printf 'Commit: %s\n' "$BUILD_SOURCEVERSION"
+                    printf 'Agent: %s\n' "$AGENT_NAME"
+                    printf 'OS: %s %s\n' "$AGENT_OS" "$AGENT_OSARCHITECTURE"
+                    # Outbound network: any HTTP status means the agent reached the
+                    # internet; 000 means no response.
+                    mcr_status="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 20 https://mcr.microsoft.com/v2/ || true)"
+                    echo "HTTP status from mcr.microsoft.com: ${mcr_status}"
+                  displayName: Record agent, source and network facts
+
+                # Check the default managed identity returned by instance
+                # metadata against the pool configuration. This check does not
+                # enumerate attached identities or establish their Azure
+                # permissions.
+                - template: /build/templates/setup-toolchain.yml@self
+                  parameters:
+                    reportAgentIdentity: ${{ parameters.reportAgentIdentity }}
+                    dotnet: true
+                    docker: true
+                    azureCli: true
+                    pwsh: true
+                    psql: true
+
+                - bash: |
+                    set -euo pipefail
+                    make -s restore
+                    make -s build
+                  displayName: make build
+
+                - bash: |
+                    set -euo pipefail
+                    make -s unit-test
+                  displayName: make unit-test
+
+                # The CLI and configuration rendering the deploy jobs use, offline.
+                - bash: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    make -s install-cli
+                    if [[ "$(command -v tyger)" != "$(go env GOPATH)/bin/tyger" ]]; then
+                      ci_error "The tyger on PATH isn't the one this job just built."
+                      exit 1
+                    fi
+                    export EXPLICIT_IMAGE_TAG="bringup-check-amd64"
+                    ci_render_config "${TYGER_JOB_DIR}/tygerci.yml"
+                    TYGER_ENVIRONMENT_NAME=tygercipriv TYGER_USE_PRIVATE_LINK=true \
+                      ci_render_config "${TYGER_JOB_DIR}/tygercipriv.yml"
+                  displayName: Build the CLI; render both environments' configuration
+
+                # Restore dependencies and build the images locally under the configured network policy. Do not push the images.
+                - bash: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    if [[ -z "${GOPROXY_DOCKER_DEFAULT_NETWORK:-}" ]]; then
+                      ci_error "GOPROXY_DOCKER_DEFAULT_NETWORK isn't set; can't build images."
+                      exit 1
+                    fi
+                    export GOPROXY="${GOPROXY_DOCKER_DEFAULT_NETWORK}"
+                    tag="bringup-${BUILD_BUILDID}"
+                    scripts/build-images.sh --test --server --client --arch amd64 --registry localhost --tag "${tag}"
+                    docker run --rm --network none --pull never "localhost/tyger-cli:${tag}-amd64" --help >/dev/null
+                    echo "Images built; the CLI image runs."
+                  displayName: Build the images locally (no push)
+
+                - template: /build/templates/job-cleanup.yml@self

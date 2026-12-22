@@ -58,6 +58,13 @@ export default defineConfig({
           { text: "<code>tyger-proxy</code>", link: "/reference/tyger-proxy" },
         ],
       },
+      {
+        text: "Contributing",
+        collapsed: true,
+        items: [
+          { text: "Developer guide", link: "/contributing/developer-guide" },
+        ],
+      },
     ],
 
     socialLinks: [

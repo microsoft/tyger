@@ -1,0 +1,222 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Tyger: remove pull request environments (Azure Pipelines).
+#
+# Every 6 hours, and on manual runs from main: for each pull request
+# environment slot (see azure-pipelines-pr.yml), if no open pull request maps
+# to the slot, uninstalls the slot's environments tyger-gprS and
+# tyger-gprSpriv with `tyger cloud uninstall --all` (what
+# `make remove-environment` runs). That removes each environment's base
+# resource group, its organization resource groups (such as
+# tyger-gprS-lamna) and its entries in shared resources, not only the two
+# base groups.
+#
+# Configure validation and cleanup to use the same Exclusive lock check for
+# each slot. After acquiring it, this stage checks GitHub's open PR list.
+# It keeps the slot if a returned PR maps to it or the lookup fails.
+# Other slots run independently. The list can change during or after the
+# lookup; the lock coordinates pipeline stages, not changes on GitHub.
+# Wait for the old cleanup workflow and any manual operations to finish
+# before enabling this schedule.
+#
+# Before enabling this pipeline, delete .github/workflows/delete-pr-environments.yml:
+# it removes the same resource groups without taking the slot locks.
+#
+# Runs only reviewed code from main: extends the 1ES Official template.
+# Configure it like the main-only pipelines (see the header of
+# azure-pipelines-internal.yml): created from main, restricted queue and edit
+# permissions; its connection has Branch control for main and may delete only
+# the tyger-gpr* resource groups and their entries in shared resources.
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
+# DRAFT. Values marked TODO are placeholders.
+
+name: pr-cleanup-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+schedules:
+  - cron: "0 */6 * * *"
+    displayName: Every 6 hours
+    branches:
+      include:
+        - main
+    # Pull requests close without changes to main, so run every time.
+    always: true
+
+parameters:
+  # Must match azure-pipelines-pr.yml.
+  - name: prSlots
+    displayName: Pull request environment slots (don't change)
+    type: object
+    default: [38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52]
+
+variables:
+  # Expected platform identity of the agent pools (see the header).
+  - group: tyger-pool-identity
+  # Windows pool for the 1ES templates' injected source analysis.
+  - name: analysisPool
+    value: "TODO-windows-analysis-pool"
+  - name: linuxPool
+    value: "TODO-tyger-ado-linux"
+  - name: linuxPoolImage
+    value: "TODO-tyger-linux-image"
+  # Deletes the tyger-gpr* resource groups and their entries in shared
+  # resources. May be the pull request pipeline's deploy identity, through a
+  # separate connection with Branch control for main.
+  - name: cleanupServiceConnection
+    value: "TODO-tyger-pr-cleanup"
+  # Same prefix as azure-pipelines-pr.yml.
+  - name: prAdoEnvironmentPrefix
+    value: "TODO-tyger-pr-slot-"
+  - name: gitHubRepository
+    value: microsoft/tyger
+
+extends:
+  template: templates/1es-pipeline.yml
+  parameters:
+    official: true
+    analysisPool: ${{ variables.analysisPool }}
+    stages:
+      - ${{ each slot in parameters.prSlots }}:
+          - stage: Slot${{ slot }}
+            displayName: Remove tyger-gpr${{ slot }} environments if unused
+            dependsOn: []
+            condition: >-
+              and(eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+              in(variables['Build.Reason'], 'Schedule', 'Manual'))
+            lockBehavior: sequential
+            jobs:
+              - deployment: RemoveIfUnused
+                displayName: Remove tyger-gpr${{ slot }} and tyger-gpr${{ slot }}priv if no open pull request uses them
+                environment: ${{ variables.prAdoEnvironmentPrefix }}${{ slot }}
+                pool:
+                  name: ${{ variables.linuxPool }}
+                  image: ${{ variables.linuxPoolImage }}
+                  os: linux
+                timeoutInMinutes: 120
+                strategy:
+                  runOnce:
+                    deploy:
+                      steps:
+                        - checkout: self
+                          fetchDepth: 0
+                          persistCredentials: false
+                        - template: /build/templates/setup-toolchain.yml@self
+                        - task: AzureCLI@2
+                          displayName: Remove the slot's environments unless an open pull request uses it
+                          inputs:
+                            azureSubscription: ${{ variables.cleanupServiceConnection }}
+                            scriptType: bash
+                            scriptLocation: inlineScript
+                            keepAzSessionActive: true
+                            inlineScript: |
+                              set -euo pipefail
+                              source build/scripts/ci-helpers.sh
+                              [[ "$SLOT" =~ ^(3[89]|4[0-9]|5[0-2])$ ]] || {
+                                ci_error "Slot is outside the cleanup range 38–52; not deleting."
+                                exit 1
+                              }
+
+                              # Which of the slot's environments exist. Most slots
+                              # have none, and then GitHub isn't asked at all.
+                              make -s install-cli
+                              existing=()
+                              for private in false true; do
+                                name="tyger-gpr${SLOT}"
+                                [[ "${private}" == "true" ]] && name="${name}priv"
+                                cfg="${TYGER_JOB_DIR}/${name}.yml"
+                                TYGER_ENVIRONMENT_NAME="${name}" TYGER_USE_PRIVATE_LINK="${private}" \
+                                  ci_render_config "${cfg}"
+                                subscription="$(yq -r '.cloud.subscriptionId' "${cfg}")"
+                                exists="$(az group exists --subscription "${subscription}" -n "${name}")"
+                                if [[ "${exists}" == "true" ]]; then
+                                  existing+=("${name}")
+                                elif [[ "${exists}" != "false" ]]; then
+                                  ci_error "Couldn't tell whether ${name} exists."
+                                  exit 1
+                                fi
+                              done
+                              if (( ${#existing[@]} == 0 )); then
+                                echo "Slot ${SLOT}: neither base resource group exists; skipping uninstall."
+                                exit 0
+                              fi
+
+                              open_prs="$(ci_open_pull_requests "${GITHUB_REPOSITORY}")"
+                              while read -r number; do
+                                [[ -z "${number}" ]] && continue
+                                mapped_slot="$(ci_pr_environment_slot "$number")" || {
+                                  ci_error "Could not map an open pull request; keeping this slot."
+                                  exit 1
+                                }
+                                if [[ "$mapped_slot" == "$SLOT" ]]; then
+                                  echo "Open pull request ${number} uses slot ${SLOT}; keeping its environments."
+                                  exit 0
+                                fi
+                              done <<<"${open_prs}"
+
+                              for name in "${existing[@]}"; do
+                                echo "Uninstalling ${name}: no PR returned by GitHub maps to slot ${SLOT}."
+                                tyger cloud uninstall -f "${TYGER_JOB_DIR}/${name}.yml" --all
+                              done
+                          env:
+                            SLOT: ${{ slot }}
+                            GITHUB_REPOSITORY: $(gitHubRepository)
+                        - template: /build/templates/job-cleanup.yml@self
+
+      # List PR-prefixed resource groups that do not exactly match a slot's
+      # base names. These may be organization groups belonging to an active
+      # slot. This report does not determine ownership or authorize deletion.
+      - stage: Unmapped
+        displayName: Report PR-prefixed resource groups that aren't slot base names
+        dependsOn: []
+        condition: >-
+          and(eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+          in(variables['Build.Reason'], 'Schedule', 'Manual'))
+        jobs:
+          - job: Report
+            displayName: Report resource groups that aren't slot base names
+            pool:
+              name: ${{ variables.linuxPool }}
+              image: ${{ variables.linuxPoolImage }}
+              os: linux
+            timeoutInMinutes: 15
+            steps:
+              - checkout: self
+                fetchDepth: 1
+                persistCredentials: false
+              - template: /build/templates/setup-toolchain.yml@self
+              - task: AzureCLI@2
+                displayName: List tyger-gpr resource groups that aren't slot base names
+                inputs:
+                  azureSubscription: ${{ variables.cleanupServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    subscription="$(TYGER_ENVIRONMENT_NAME=tyger-gpr38 scripts/get-config.sh -e .cloud.subscriptionId)"
+                    groups="$(az group list --subscription "${subscription}" \
+                      --query "[?starts_with(name, 'tyger-gpr')].name" -o tsv)"
+                    unmapped=0
+                    while read -r group; do
+                      [[ -z "${group}" ]] && continue
+                      if [[ "${group}" =~ ^tyger-gpr([0-9]+)(priv)?$ \
+                        && " ${SLOTS//,/ } " == *" ${BASH_REMATCH[1]} "* ]]; then
+                        continue
+                      fi
+                      ci_warning "Resource group ${group} is not a slot base name; check its owning environment before taking action."
+                      unmapped=$((unmapped + 1))
+                    done <<<"${groups}"
+                    echo "Resource groups that aren't slot base names: ${unmapped}."
+                env:
+                  SLOTS: ${{ join(',', parameters.prSlots) }}
+              - template: /build/templates/job-cleanup.yml@self

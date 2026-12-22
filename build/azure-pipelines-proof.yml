@@ -1,0 +1,339 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Tyger: sign-in and network proof (Azure Pipelines). Manual runs on main only.
+#
+# Proves, against the EXISTING shared CI environments, what the internal
+# pipeline (azure-pipelines-internal.yml) depends on, before it is trusted to
+# deploy:
+#   - each test identity signs in to Tyger through its own service connection
+#     and holds exactly its expected role (owner or contributor)
+#   - Tyger refuses the operator for lack of roles, but the operator can
+#     read server logs through Kubernetes
+#   - a protected Tyger call succeeds after the first token expires; after 15
+#     minutes the job requests an Azure token for another resource
+#   - the legacy organization's certificate route works (optional)
+#   - tygercipriv is reachable from inside its network and refuses the same
+#     signed request from outside
+#
+# It pushes no images and deploys nothing: it uses no build or deploy
+# connection. It writes only test data (buffers, codespecs, short runs).
+# Each stage holds its Azure DevOps environment lock. Before running this
+# check, let any deployment or scaling operation finish and keep GitHub Actions
+# and manual deployments paused for the run. They do not use this lock.
+# The job that takes the lock appears in deployment history but deploys nothing.
+#
+# Configure it in Azure DevOps like the internal pipeline (see the header of
+# azure-pipelines-internal.yml): created from main, restricted queue and edit
+# permissions, and authorized on the same pools, test connections and
+# environments, which carry the Branch control checks. The stage conditions
+# below only fail fast; they aren't a control.
+#
+# Pool administrators: set TygerPoolPlatformTenantId and
+# TygerPoolPlatformPrincipalId in the tyger-pool-identity variable group
+# from the verified platform identity. Authorize only the pipelines that
+# use this check. Bring-up report mode can help identify a candidate on
+# its unprivileged Linux pool; verify the IDs independently before saving
+# them. Do not grant bring-up access to credentialed pools for discovery.
+#
+# Runs only reviewed code from main: extends the 1ES Official template
+# (templates/1es-pipeline.yml).
+#
+# Provision the resources named in templates/shared-ci-resources.yml before
+# running this pipeline. A successful bring-up does not verify those checks.
+
+name: proof-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none
+pr: none
+
+parameters:
+  - name: keepAzSessionActive
+    displayName: Keep the Azure CLI session active in long steps
+    type: boolean
+    default: true
+
+  # Token-renewal variants. KeepAlive is the setting the internal pipeline
+  # uses and must pass. Plain is diagnostic: without the keep-alive option,
+  # expected to fail if the option is what keeps long steps working.
+  - name: tokenRenewalVariants
+    displayName: Token-renewal variants
+    type: object
+    default:
+      - name: KeepAlive
+        keepAzSessionActive: true
+        mustPass: true
+      - name: Plain
+        keepAzSessionActive: false
+        mustPass: false
+
+  # The longest a renewal test may wait for the first token to expire.
+  - name: tokenRenewalMaxMinutes
+    displayName: Token-renewal limit (minutes)
+    type: number
+    default: 150
+
+  - name: runLegacy
+    displayName: Check the legacy organization's certificate sign-in
+    type: boolean
+    default: false
+
+  - name: checkPrivateNetwork
+    displayName: Check tygercipriv from inside and outside its network
+    type: boolean
+    default: true
+
+variables:
+  - template: templates/shared-ci-resources.yml
+  # Tests that check the signed-in identity's role.
+  - name: roleTests
+    value: "TestExpectedRoleAssignments|TestForbiddenOperationsWithContributorRole"
+
+extends:
+  template: templates/1es-pipeline.yml
+  parameters:
+    official: true
+    analysisPool: ${{ variables.analysisPool }}
+    stages:
+      # ===========================================================================
+      # tygerci: sign-in as each identity, and token renewal.
+      # ===========================================================================
+      - stage: ProofTygerCI
+        displayName: Sign-in and token renewal on tygerci
+        condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+        lockBehavior: sequential
+        variables:
+          TYGER_ENVIRONMENT_NAME: tygerci
+        jobs:
+          # Takes the environment's exclusive lock for this stage, and checks
+          # every organization's API answers before anything else runs.
+          - deployment: HoldLockTygerCI
+            displayName: Hold tygerci's lock; check the APIs answer
+            environment: ${{ variables.tygerciAdoEnvironment }}
+            pool:
+              name: ${{ variables.linuxPool }}
+              image: ${{ variables.linuxPoolImage }}
+              os: linux
+            timeoutInMinutes: 15
+            strategy:
+              runOnce:
+                deploy:
+                  steps:
+                    - checkout: self
+                      fetchDepth: 1
+                      persistCredentials: false
+                    - template: /build/templates/setup-toolchain.yml@self
+                      parameters:
+                        azureCli: false
+                    - bash: |
+                        set -euo pipefail
+                        source build/scripts/ci-helpers.sh
+                        cfg="${TYGER_JOB_DIR}/environment.yml"
+                        ci_render_config "${cfg}"
+                        domains="$(yq -r '.organizations[].api.domainName' "${cfg}")"
+                        while read -r domain; do
+                          curl -sSf --connect-timeout 10 --max-time 30 "https://${domain}/metadata" \
+                            | jq -e '(.apiVersions | length) > 0' >/dev/null
+                          echo "API answers: ${domain}"
+                        done <<<"${domains}"
+                      displayName: Check the APIs answer
+                    - template: /build/templates/job-cleanup.yml@self
+
+          - job: SignInOwner
+            displayName: Owner identity - sign-in and role
+            dependsOn: HoldLockTygerCI
+            pool:
+              name: ${{ variables.linuxPool }}
+              image: ${{ variables.linuxPoolImage }}
+              os: linux
+            timeoutInMinutes: 30
+            steps:
+              - checkout: self
+                fetchDepth: 0
+                persistCredentials: false
+              - template: /build/templates/setup-toolchain.yml@self
+              - task: AzureCLI@2
+                displayName: Sign in as owner; role tests
+                inputs:
+                  azureSubscription: ${{ variables.testOwnerServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    ci_tyger_sign_in lamna '["owner"]'
+                    make -s integration-test-no-up INTEGRATION_TEST_FLAGS="-assert-role owner -run '${ROLE_TESTS}'"
+                env:
+                  ROLE_TESTS: $(roleTests)
+              - template: /build/templates/job-cleanup.yml@self
+
+          - job: SignInContributor
+            displayName: Contributor identity - sign-in and role
+            dependsOn: HoldLockTygerCI
+            pool:
+              name: ${{ variables.linuxPool }}
+              image: ${{ variables.linuxPoolImage }}
+              os: linux
+            timeoutInMinutes: 30
+            steps:
+              - checkout: self
+                fetchDepth: 0
+                persistCredentials: false
+              - template: /build/templates/setup-toolchain.yml@self
+              - task: AzureCLI@2
+                displayName: Sign in as contributor; role tests
+                inputs:
+                  azureSubscription: ${{ variables.testContributorServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    ci_tyger_sign_in lamna '["contributor"]'
+                    make -s integration-test-no-up INTEGRATION_TEST_FLAGS="-assert-role contributor -run '${ROLE_TESTS}'"
+                env:
+                  ROLE_TESTS: $(roleTests)
+              - template: /build/templates/job-cleanup.yml@self
+
+          # Runs only TestServerLogs. TestCloudMigrations starts a migration job
+          # with the images the configuration names, and this pipeline doesn't
+          # know which tag is deployed; the internal pipeline runs it.
+          - job: SignInOperator
+            displayName: Operator login refusal and server-log access
+            dependsOn: HoldLockTygerCI
+            pool:
+              name: ${{ variables.linuxPool }}
+              image: ${{ variables.linuxPoolImage }}
+              os: linux
+            timeoutInMinutes: 60
+            steps:
+              - checkout: self
+                fetchDepth: 0
+                persistCredentials: false
+              - template: /build/templates/setup-toolchain.yml@self
+              - task: AzureCLI@2
+                displayName: Check that Tyger denies login and Kubernetes allows log access
+                inputs:
+                  azureSubscription: ${{ variables.testOperatorServiceConnection }}
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    source build/scripts/ci-helpers.sh
+                    ci_run_operator_tests '^TestServerLogs$'
+              - template: /build/templates/job-cleanup.yml@self
+
+          - ${{ if eq(parameters.runLegacy, true) }}:
+              - job: SignInLegacy
+                displayName: Legacy organization - certificate sign-in
+                dependsOn: HoldLockTygerCI
+                pool:
+                  name: ${{ variables.linuxPool }}
+                  image: ${{ variables.linuxPoolImage }}
+                  os: linux
+                timeoutInMinutes: 30
+                steps:
+                  - checkout: self
+                    fetchDepth: 0
+                    persistCredentials: false
+                  - template: /build/templates/setup-toolchain.yml@self
+                  - task: AzureCLI@2
+                    displayName: Read the certificate; sign in; one protected call
+                    inputs:
+                      azureSubscription: ${{ variables.testLegacyServiceConnection }}
+                      scriptType: bash
+                      scriptLocation: inlineScript
+                      inlineScript: |
+                        set -euo pipefail
+                        source build/scripts/ci-helpers.sh
+                        cfg="${TYGER_JOB_DIR}/environment.yml"
+                        ci_render_config "${cfg}"
+                        if [[ "$(az account show --query tenantId -o tsv)" != "$(yq -r '.cloud.tenantId' "${cfg}")" ]]; then
+                          ci_error "The legacy connection isn't in the tenant of the vault's subscription."
+                          exit 1
+                        fi
+                        ci_tyger_sign_in legacy any
+                        tyger codespec list --limit 1 >/dev/null
+                        echo "Legacy organization: protected call succeeded."
+                  - template: /build/templates/job-cleanup.yml@self
+
+          # Sign in once as owner, then keep calling Tyger until the first token
+          # has expired (see ci_token_renewal_proof).
+          - ${{ each variant in parameters.tokenRenewalVariants }}:
+              - job: TokenRenewal${{ variant.name }}
+                displayName: Token renewal past the first token's expiry (${{ variant.name }})
+                dependsOn: HoldLockTygerCI
+                pool:
+                  name: ${{ variables.linuxPool }}
+                  image: ${{ variables.linuxPoolImage }}
+                  os: linux
+                timeoutInMinutes: 180
+                ${{ if eq(variant.mustPass, false) }}:
+                  continueOnError: true
+                steps:
+                  - checkout: self
+                    fetchDepth: 0
+                    persistCredentials: false
+                  - template: /build/templates/setup-toolchain.yml@self
+                  - task: AzureCLI@2
+                    displayName: Protected calls until after the first token expires
+                    inputs:
+                      azureSubscription: ${{ variables.testOwnerServiceConnection }}
+                      scriptType: bash
+                      scriptLocation: inlineScript
+                      keepAzSessionActive: ${{ variant.keepAzSessionActive }}
+                      inlineScript: |
+                        set -euo pipefail
+                        source build/scripts/ci-helpers.sh
+                        ci_tyger_sign_in lamna '["owner"]'
+                        ci_token_renewal_proof "${MAX_MINUTES}" "${FRESH_TOKEN_RESOURCE}"
+                    env:
+                      MAX_MINUTES: ${{ parameters.tokenRenewalMaxMinutes }}
+                      FRESH_TOKEN_RESOURCE: $(freshTokenResource)
+                  - template: /build/templates/job-cleanup.yml@self
+
+      # ===========================================================================
+      # tygercipriv: owner sign-in on the private pool; the network check.
+      # ===========================================================================
+      - ${{ if eq(parameters.checkPrivateNetwork, true) }}:
+          - stage: ProofTygerCIPriv
+            displayName: Private network on tygercipriv
+            dependsOn: []
+            condition: eq(variables['Build.SourceBranch'], 'refs/heads/main')
+            lockBehavior: sequential
+            variables:
+              TYGER_ENVIRONMENT_NAME: tygercipriv
+              TYGER_USE_PRIVATE_LINK: "true"
+            jobs:
+              - deployment: HoldLockTygerCIPriv
+                displayName: Hold tygercipriv's lock
+                environment: ${{ variables.tygerciprivAdoEnvironment }}
+                pool:
+                  name: ${{ variables.privatePool }}
+                  image: ${{ variables.privatePoolImage }}
+                  os: linux
+                timeoutInMinutes: 10
+                strategy:
+                  runOnce:
+                    deploy:
+                      steps:
+                        - checkout: none
+                        - bash: echo "Holding the environment's lock for this stage."
+                          displayName: Hold the lock
+
+              - template: /build/templates/private-network-check.yml@self
+                parameters:
+                  privatePool:
+                    name: ${{ variables.privatePool }}
+                    image: ${{ variables.privatePoolImage }}
+                    os: linux
+                  probePool:
+                    name: ${{ variables.probePool }}
+                    image: ${{ variables.probePoolImage }}
+                    os: linux
+                  ownerServiceConnection: ${{ variables.testOwnerServiceConnection }}
+                  keepAzSessionActive: ${{ parameters.keepAzSessionActive }}
+                  dependsOn:
+                    - HoldLockTygerCIPriv
+                  runBasicTest: true
+                  publicStorageControlUrl: ${{ variables.publicStorageControlUrl }}
